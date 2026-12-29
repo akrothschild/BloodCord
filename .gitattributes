@@ -1,0 +1,3 @@
+# Include Blood sources once GitHub Linguist recognizes the extension.
+*.blood text eol=lf linguist-detectable=true
+media/Cargo.lock linguist-generated

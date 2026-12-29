@@ -1,5 +1,7 @@
 # BloodCord 0.6.2
 
+[![Built with Blood](https://img.shields.io/badge/Built_with-Blood-cf1020)](https://blood-lang.org/) ![Windows x64](https://img.shields.io/badge/Windows-x64-2563eb) ![Electron free](https://img.shields.io/badge/Electron-free-238636)
+
 An unofficial Discord client. Powered by Blood.
 
 **Account safety**  A user reported an account restriction after a DM and a disablement after a server message. The specific cause is unknown. Avoid direct sign-in and older builds. Use Discord's official app or website for messaging, account checks and verification. Do not retry the flagged send. [Discord's policy on account automation](https://support.discord.com/hc/en-us/articles/115002192352-Automated-User-Accounts-Self-Bots) explains the account risk. A successful connection does not establish approval.
@@ -89,3 +91,7 @@ Optional diagnostics run without displaying a window. From PowerShell, use `(Sta
 - `--verify-native` checks the standard PKCE vector, randomness, a loopback-only simulated denial and audio enumeration. Exit 0 means success. Codes 11–12 indicate cryptographic API errors, 13–16 indicate a callback test failure. Do not run during a real sign-in.
 - `--check-gateway` contacts only Discord's public API and Gateway. Exit 0 means discovery, secure WebSocket, HELLO and heartbeat ACK succeeded. Codes 21–22 indicate discovery problems, 23–29 indicate connection or upgrade problems, and 30–32 indicate protocol failures. It does not send account credentials.
 - `--check-reader` exercises the background reader using a public WebSocket connection. Exit 0 means the reader returned HELLO and heartbeat ACK and shut down. Exit 61 or 62 indicates an upgrade or reader failure.
+
+## About the code
+
+The [Blood client](client/) implements the desktop interface and application logic. [Rust](media/src/) provides native media and sign-in components. PowerShell handles the build. GitHub’s language chart currently omits Blood files. Follow [Linguist #8427](https://github.com/github-linguist/linguist/pull/8427) for progress on recognition.
