@@ -1,0 +1,15 @@
+.tools/
+*.zip
+release-stage/
+release.json
+*.exe
+*.dll
+*.dll.lib
+**/history.json
+**/Messages/
+**/messages/
+.live-profile/
+client/native/
+application-id.txt
+BloodGram-Handoff.md
+BloodSteam-Handoff.md

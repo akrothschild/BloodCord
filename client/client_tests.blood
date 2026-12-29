@@ -1,0 +1,12 @@
+namespace client
+test "empty DM inbox replaces the server composer" { client.smoke.verify_dm_home() }
+
+test "account callback and server validation" { client.smoke.verify_signin() }
+test "gateway sequence and heartbeat" { client.smoke.verify_gateway() }
+test "RPC activity framing" { client.smoke.verify_presence() }
+test "settings layout" { client.smoke.verify_panel() }
+test "direct and group messages remain isolated" { client.smoke.verify_live() }
+test "voice signaling and stream isolation" { provide { Windows } { client.smoke.verify_voice() } }
+test "challenge handling" { client.smoke.verify_challenges() }
+
+

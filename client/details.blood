@@ -1,0 +1,230 @@
+namespace client
+
+fn decorate(mut p: Post, row: std.json.Cursor) {
+    if (try row.field("attachments")) is .Ok(files) {
+        let list = files
+        let names: Vec<str> = []
+        loop {
+            let .Some(file) = list.next_elem() ?? Option.None else { break }
+            names.push(file.str_or("filename", "Attachment") ?? "Attachment")
+        }
+        p.media = std.text.join(names, "   ·   ")
+    }
+    if (try row.field("embeds")) is .Ok(cards) {
+        let list = cards
+        if (list.next_elem() ?? Option.None) is .Some(card) && p.media.is_empty() {
+            p.media = card.str_or("title", "Embedded content") ?? "Embedded content"
+        }
+    }
+    if (try row.field("activity")) is .Ok(_) {
+        p.media = "Game invite · Open in Discord"
+    }
+    if !p.media.is_empty() && p.body == "[Attachment or non-text message]" { p.body = "" }
+    if (try row.field("referenced_message")) is .Ok(refmsg) {
+        p.reply = refmsg.str_or("content", "") ?? ""
+    }
+    if (try row.field("reactions")) is .Ok(reactions) {
+        let list = reactions
+        let labels: Vec<str> = []
+        loop {
+            let .Some(item) = list.next_elem() ?? Option.None else { break }
+            let .Ok(emoji) = try item.field("emoji") else { continue }
+            let name = emoji.str_or("name", "") ?? ""
+            let count = item.u64_or("count", 0) ?? 0
+            if !name.is_empty() { labels.push("$name  $count") }
+            if labels.len() == 6 { break }
+        }
+        p.reactions = std.text.join(labels, "      ")
+    }
+}
+
+fn short_time(stamp: str) -> str {
+    if stamp.len() >= 16 && stamp.byte(10) == 84 && stamp.floor_char_boundary(16) == 16 {
+        return "${stamp[0..10]}   ${stamp[11..16]} UTC"
+    }
+    stamp.clone()
+}
+
+fn mark(s: Model, mut v: ui.View<Event>) {
+    v.row("mark", ui.Box { w: .Hug, align: .Center }) { mut v =>
+        if !s.icons.is_empty() { show_photo(mut v, "diamond", s.icons[0], 28.0) }
+        label(mut v, " BLOOD", 0xff404f, 22.0, 3)
+        label(mut v, "CORD", INK, 22.0, 3)
+    }
+}
+
+fn welcome(s: Model, mut v: ui.View<Event>) {
+    let bg = v.style(fill(0x0c0c10))
+    let card = v.style(ui.Style { radius: 22.0, ..fill(0x19191f) })
+    let tile = v.style(ui.Style { radius: 12.0, ..fill(0x2d191f) })
+    v.col("welcome", ui.Box { h: .Fill, style: bg, align: .Center, justify: .Center, gap: 20.0 }) { mut v =>
+        mark(s, mut v)
+        v.col("card", ui.Box { w: .Fixed { pt: 510.0 }, h: .Hug, style: card, gap: 17.0, pad: ui.Insets.all(34.0) }) { mut v =>
+            label(mut v, "Welcome back", INK, 30.0, 3)
+            label(mut v, "Connect a Discord profile to BloodCord", MUTED, 15.0, 1)
+            let account = s.panel.account
+            if !account.username.is_empty() {
+                action(mut v, "options", "View profile · @${account.username}", ACCENT, .Settings)
+            } else if decimal_id(account.app_id) && account.listener == INVALID {
+                action(mut v, "oauth", "Sign in with Discord", ACCENT, .Control { action: .Authorize })
+            } else {
+                action(mut v, "options", "Set up Discord sign-in", ACCENT, .Settings)
+            }
+            label(mut v, "OAuth shows your profile and servers. Application ID required.", MUTED, 13.0, 1)
+            v.col("personal", ui.Box { style: tile, gap: 12.0, pad: ui.Insets.all(18.0), h: .Hug }) { mut v =>
+                label(mut v, "EXPERIMENTAL   /   READ-ONLY CHAT", 0xff8188, 12.0, 3)
+                label(mut v, "Account disablements reported. Direct access is risky.", INK, 14.0, 2)
+                action(mut v, "direct", "Direct sign-in  ·  Read risks", 0x553039, .Online { action: .Login })
+            }
+            label(mut v, "QR code or passkey", INK, 16.0, 3)
+            label(mut v, "Signs you into Discord in your browser only.", MUTED, 14.0, 1)
+            action(mut v, "web", "Discord web login   ↗", 0x30303b, .Control { action: .Official })
+            if s.live.status != "Disconnected" { v.text_box("notice", s.live.status, .Fill, .Hug, v.style(ink(0xff939a, 14.0, 2))) }
+        }
+        label(mut v, "Unofficial client    ·    Powered by Blood", MUTED, 13.0, 1)
+    }
+}
+
+fn live_column(s: Model, mut v: ui.View<Event>) {
+    let bg = v.style(fill(PANEL))
+    let tile = v.style(ui.Style { radius: 12.0, ..fill(0x1b1b22) })
+    v.scroll("live-column", ui.Box { w: .Fixed { pt: 228.0 }, h: .Fill, style: bg, gap: 14.0, pad: ui.Insets.all(14.0) }) { mut v =>
+        label(mut v, "◉    LIVE", 0xff5564, 16.0, 3)
+        v.col("voice-info", ui.Box { style: tile, gap: 9.0, pad: ui.Insets.all(14.0), h: .Hug }) { mut v =>
+            label(mut v, "Voice", INK, 15.0, 3)
+            label(mut v, if s.live.voice.channel.is_empty() { "Not connected" } else { s.live.voice.name.clone() }, MUTED, 13.0, 1)
+            for person in s.live.speakers {
+                if person.channel == s.live.voice.channel { label(mut v, "Live · ${person.name}", 0xff6976, 13.0, 2) }
+            }
+        }
+        if !s.live.games.is_empty() {
+            label(mut v, "NOW PLAYING", MUTED, 11.0, 3)
+            for game in s.live.games { label(mut v, game.name, INK, 13.0, 2) }
+        }
+        for member in s.live.members {
+            if member.icon == s.live.voice.channel && !member.icon.is_empty() { label(mut v, member.name, INK, 13.0, 2) }
+        }
+        label(mut v, "RECENT AUTHORS", MUTED, 11.0, 3)
+        let seen: Vec<str> = []
+        let room = s.rooms[s.active]
+        for j in 0..room.posts.len() {
+            let i = room.posts.len() - 1 - j
+            let name = room.posts[i].author
+            if seen.contains(name) || name.is_empty() { continue }
+            seen.push(name.clone())
+            v.row("person-$j", ui.Box { gap: 10.0, align: .Center, h: .Fixed { pt: 38.0 } }) { mut v =>
+                let icon = if i < room.faces.len() { photo_id(s.live, room.faces[i]) } else { ui.ImageId.none() }
+                if icon.is_none() { avatar(mut v, name, 32.0) } else { show_photo(mut v, "photo", icon, 32.0) }
+                label(mut v, name, INK, 14.0, 2)
+            }
+        }
+    }
+}
+fn command_bar(s: Model, mut v: ui.View<Event>) {
+    let bg = v.style(fill(0x0c0c10))
+    let field = v.style(ui.Style { radius: 8.0, bg: .Some(rgb(0x222229)), pad: ui.Insets.xy(14.0, 7.0), ..ink(INK, 14.0, 1) })
+    v.row("commands", ui.Box { style: bg, align: .Center, gap: 16.0, h: .Fixed { pt: 60.0 }, pad: ui.Insets.xy(18.0, 0.0) }) { mut v =>
+        mark(s, mut v)
+        v.field("command", "Search messages or type /dm, /pins, /media, /chat, #channel", s.query, ui.FieldSpec { style: field }) { move value => Event.Find { value: move value } }
+        v.on_key(.Enter, ui.Mods {}, .Command)
+    }
+}
+fn run_command(mut s: Model) needs { Windows } {
+    let q = fold_name(s.query.trim())
+    if q == "/dm" { inbox(mut s, "", "Discord DMs"); return }
+    if q == "/settings" { s.show_settings = true; s.query = ""; return }
+    if q == "/chat" || q == "/media" || q == "/pins" {
+        s.tab = if q == "/chat" { 0 } else if q == "/pins" { 1 } else { 2 }
+        s.query = ""
+        s.page = 0
+        s.show_settings = false
+        return
+    }
+    if !q.is_empty() && q.byte(0) == 35 {
+        for i in s.live.base..s.rooms.len() {
+            if s.rooms[i].server == s.rooms[s.active].server && "#${fold_name(s.rooms[i].name)}" == q { show_channel(mut s, i); return }
+        }
+        s.notice = "Channel not found in this server."
+    }
+}
+fn footer(s: Model, mut v: ui.View<Event>) {
+    let bg = v.style(fill(0x0c0c10))
+    let c = s.live.voice
+    v.row("footer", ui.Box { style: bg, h: .Fixed { pt: 54.0 }, align: .Center, gap: 15.0, pad: ui.Insets.xy(20.0, 0.0) }) { mut v =>
+        v.row("profile-trigger", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            profile_photo(s, mut v, 34.0)
+            label(mut v, "@${s.live.username}", INK, 14.0, 3)
+        }
+        v.on_click(.Profile)
+        glyph(mut v, s, "mic", if c.muted { 2 } else { 1 }, if c.muted { "Unmute microphone" } else { "Mute microphone" }, 24.0, .Online { action: .Media { cmd: .Mute } })
+        glyph(mut v, s, "sound", if c.deaf { 4 } else { 3 }, if c.deaf { "Undeafen" } else { "Deafen" }, 24.0, .Online { action: .Media { cmd: .Deafen } })
+        glyph(mut v, s, "gear", 5, "Settings", 24.0, .Settings)
+        label(mut v, if s.live.gateway.ready { "●  Connected" } else { "Offline" }, if s.live.gateway.ready { 0x67da9b } else { MUTED }, 13.0, 2)
+        if s.live.latency > 0 { label(mut v, "Gateway  ~${s.live.latency} ms", MUTED, 13.0, 1) }
+        v.spacer("gap", .Fill, .Hug)
+        if v.vp().w >= 1080.0 { label(mut v, "Unofficial client   ·   Powered by Blood", MUTED, 13.0, 1) }
+    }
+}
+
+fn presence(mut l: Live, raw: str) {
+    let bytes = std.bytes.of_str(raw)
+    let .Ok(data) = try std.json.Cursor.new(bytes).field("d") else { return }
+    let .Ok(user) = try data.field("user") else { return }
+    let id = user.str_or("id", "") ?? ""
+    if !decimal_id(id) || (data.str_or("guild_id", "") ?? "") != l.guild { return }
+    let .Ok(items) = try data.field("activities") else { return }
+    let list = items
+    let name = user.str_or("username", "") ?? ""
+    for f in l.friends { if f.id == id { name = f.name.clone(); break } }
+    for i in 0..l.games.len() {
+        if l.games[i].id == id {
+            if name.is_empty() { name = l.games[i].icon.clone() }
+            if (try l.games.remove(i)) is .Err(_) { return }
+            break
+        }
+    }
+    if l.games.len() >= 10 { return }
+    loop {
+        let .Some(a) = list.next_elem() ?? Option.None else { break }
+        if (a.u64_or("type", 99) ?? 99) == 0 {
+            let game = a.str_or("name", "") ?? ""
+            if !game.is_empty() { l.games.push(Server { id: id.clone(), name: if name.is_empty() { game.clone() } else { "$name · $game" }, icon: name.clone() }) }
+            break
+        }
+    }
+}
+fn profile_photo(s: Model, mut v: ui.View<Event>, size: f32) {
+    let own = photo_id(s.live, s.live.photo)
+    if own.is_none() { avatar(mut v, s.live.username, size) } else { show_photo(mut v, "own", own, size) }
+}
+fn glyph(mut v: ui.View<Event>, s: Model, key: str, i: u64, name: str, size: f32, move event: Event) {
+    let st = v.style(ui.Style { radius: 11.0, bg: .Some(rgb(0x1d1d25)), hover_bg: .Some(rgb(0x463039)) })
+    v.row(key, ui.Box { w: .Fixed { pt: size + 8.0 }, h: .Fixed { pt: size + 8.0 }, style: st, align: .Center, justify: .Center }) { mut v =>
+        if i < s.icons.len() && !s.icons[i].is_none() {
+            show_photo(mut v, "image", s.icons[i], size)
+            v.describe_image(name)
+        } else { label(mut v, "◇", INK, 17.0, 3) }
+    }
+    v.on_click(move event)
+}
+fn profile_card(s: Model, mut v: ui.View<Event>) {
+    let bg = v.style(ui.Style { radius: 16.0, ..fill(0x23232c) })
+    let banner = v.style(ui.Style { radius: 12.0, ..fill(0x611c30) })
+    v.col("dismiss", ui.Box { h: .Fill, w: .Fill }) { mut v => v.spacer("outside", .Fill, .Fill) }
+    v.on_click(.Profile)
+    v.col("pop", ui.Box { h: .Fill, w: .Fixed { pt: 320.0 }, justify: .End, pad: ui.Insets.all(10.0) }) { mut v =>
+        v.col("card", ui.Box { h: .Hug, style: bg, gap: 12.0, pad: ui.Insets.all(14.0) }) { mut v =>
+            v.row("banner", ui.Box { style: banner, pad: ui.Insets.all(12.0), align: .Center }) { mut v =>
+                profile_photo(s, mut v, 64.0)
+                v.spacer("gap", .Fill, .Hug)
+                action(mut v, "close", "×", 0x351722, .Profile)
+            }
+            label(mut v, "@${s.live.username}", INK, 20.0, 3)
+            label(mut v, if s.live.gateway.ready { "●  Connected" } else { "Offline" }, 0x7ddfc7, 14.0, 2)
+            label(mut v, "${s.live.servers.len()} servers    ·    ${s.live.friends.len()} friends", MUTED, 13.0, 1)
+            label(mut v, "User ID   ${s.live.me}", MUTED, 12.0, 1)
+            action(mut v, "account", "Account & audio", 0x373741, .Settings)
+            action(mut v, "logout", "Sign out", 0x772132, .Online { action: .Logout })
+        }
+    }
+}

@@ -1,0 +1,232 @@
+namespace client
+
+priv const REDIRECT: str = "http%3A%2F%2F127.0.0.1%3A53134%2Fcallback"
+priv const INVALID: u64 = 0xffffffffffffffff
+
+pub struct Server { id: str, name: str, icon: str = "" }
+pub struct Account {
+    app_id: str = ""
+    username: str = ""
+    servers: Vec<Server> = []
+    message: str = "Enter your public Discord Application ID."
+    listener: u64 = INVALID
+    peer: u64 = INVALID
+    deadline: u64 = 0
+    peer_limit: u64 = 0
+    verifier: str = ""
+    state: str = ""
+    incoming: str = ""
+}
+
+fn decimal_id(s: str) -> bool {
+    if s.is_empty() || s.len() > 20 || s.byte(0) == 48 { return false }
+    for i in 0..s.len() { if s.byte(i) < 48 || s.byte(i) > 57 { return false } }
+    (std.num.parse_u64(s) ?? 0) > 0
+}
+
+fn url_safe(s: str) -> bool {
+    if s.is_empty() || s.len() > 1024 { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !(c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c == 45 || c == 95 || c == 46 || c == 126) { return false }
+    }
+    true
+}
+
+fn encode32(data: Vec<u8>) -> str needs { Windows } {
+    if data.len() != 32 { return "" }
+    let out: Vec<u8> = Vec.filled(48, 0)
+    let n: u32 = 48
+    if Windows.base64(data, 32, 0x40000001, mut out.items.slice_mut(0, 48), mut n) == 0 || n != 44 { return "" }
+    let result = std.text.from_utf8_slice(out.view_of()[0..43]) ?? ""
+    result.replace("+", "-").replace("/", "_")
+}
+
+fn random_string() -> str needs { Windows } {
+    let v: Vec<u8> = Vec.filled(32, 0)
+    if Windows.random(0, mut v.items.slice_mut(0, 32), 32, 2) != 0 { return "" }
+    encode32(v)
+}
+
+fn challenge(verifier: str) -> str needs { Windows } {
+    let provider: u64 = 0
+    if Windows.algorithm(mut provider, wide_ascii("SHA256"), 0, 0) != 0 { return "" }
+    defer { let _ = Windows.free_algorithm(provider, 0) }
+    let digest: Vec<u8> = Vec.filled(32, 0)
+    if Windows.hash(provider, 0, 0, std.bytes.of_str(verifier), verifier.len().to_u32(), mut digest.items.slice_mut(0, 32), 32) != 0 { return "" }
+    encode32(digest)
+}
+
+fn close_peer(mut a: Account) needs { Windows } {
+    if a.peer != INVALID { let _ = Windows.release(a.peer) }
+    a.peer = INVALID
+    a.incoming = ""
+}
+
+fn cancel(mut a: Account) needs { Windows } {
+    close_peer(mut a)
+    if a.listener != INVALID {
+        let _ = Windows.release(a.listener)
+        let _ = Windows.cleanup()
+    }
+    a.listener = INVALID
+    a.verifier = ""
+    a.state = ""
+    a.message = "Disconnected."
+}
+
+fn bind_listener(mut a: Account) -> bool needs { Windows } {
+    let data: Vec<u64> = Vec.filled(64, 0)
+    if Windows.startup(0x0202, mut data.items.slice_mut(0, 64)) != 0 { return false }
+    a.listener = Windows.socket(2, 1, 6)
+    if a.listener == INVALID {
+        let _ = Windows.cleanup()
+        return false
+    }
+    // AF_INET, port 53134 in network order, loopback only.
+    let addr: Vec<u8> = [2,0,207,142,127,0,0,1,0,0,0,0,0,0,0,0]
+    let mode: u32 = 1
+    if Windows.socket_option(a.listener, 65535, -5, mut mode, 4) != 0 || Windows.nonblock(a.listener, 0x8004667e, mut mode) != 0 || Windows.bind_local(a.listener, addr, 16) != 0 || Windows.listen(a.listener, 4) != 0 {
+        cancel(mut a)
+        return false
+    }
+    a.deadline = Windows.now() + 180000
+    true
+}
+
+fn begin(mut a: Account) needs { Windows } {
+    cancel(mut a)
+    if !decimal_id(a.app_id) { a.message = "Use the numeric public Application ID."; return }
+    if !bind_listener(mut a) { a.message = "Cannot listen on 127.0.0.1:53134."; return }
+    a.verifier = random_string()
+    a.state = random_string()
+    let pkce = challenge(a.verifier)
+    if a.verifier.len() != 43 || a.state.len() != 43 || pkce.len() != 43 {
+        cancel(mut a)
+        a.message = "Windows could not prepare sign-in."
+        return
+    }
+    let url = "https://discord.com/oauth2/authorize?client_id=${a.app_id}&response_type=code&redirect_uri=$REDIRECT&scope=identify%20guilds&state=${a.state}&code_challenge=$pkce&code_challenge_method=S256"
+    if !open_link(url) { cancel(mut a); a.message = "Cannot open the default browser."; return }
+    a.message = "Finish in your browser within three minutes."
+}
+
+fn callback(raw: str, expected: str) -> str {
+    if expected.is_empty() || !raw.contains("\r\n\r\n") { return "" }
+    let lines = raw.split("\r\n")
+    if !lines.contains("Host: 127.0.0.1:53134") { return "" }
+    let parts = lines[0].split(" ")
+    if parts.len() != 3 || parts[0] != "GET" || !parts[1].starts_with("/callback?") { return "" }
+    let state = ""
+    let code = ""
+    let denied = false
+    let query = parts[1][10..parts[1].len()].clone()
+    for pair in query.split("&") {
+        let kv = pair.split("=")
+        if kv.len() != 2 { continue }
+        if kv[0] == "state" {
+            if !state.is_empty() { return "" }
+            state = kv[1].clone()
+        }
+        if kv[0] == "code" {
+            if !code.is_empty() { return "" }
+            code = kv[1].clone()
+        }
+        if kv[0] == "error" { denied = true }
+    }
+    if state != expected { return "" }
+    if denied { return "!" }
+    if url_safe(code) { move code } else { "" }
+}
+
+fn string_field(raw: str, name: str) -> str {
+    let data = std.bytes.of_str(raw)
+    std.json.Cursor.new(data).str_or(name, "") ?? ""
+}
+
+fn parse_servers(raw: str) -> Vec<Server> fails { std.json.Bad } {
+    let data = std.bytes.of_str(raw)
+    let cursor = std.json.Cursor.new(data)
+    let servers: Vec<Server> = []
+    loop {
+        let .Some(row) = cursor.next_elem()? else { break }
+        let id = row.str_or("id", "")?
+        let name = row.str_or("name", "")?
+        if decimal_id(id) && !name.is_empty() {
+            let icon = picture_path("icons", id, row.str_or("icon", "") ?? "")
+            servers.push(Server { id: move id, name: move name, icon: move icon })
+        }
+    }
+    move servers
+}
+
+// Token lifetime ends after the two read-only API requests.
+fn exchange(mut a: Account, code: str, verifier: str) needs { Windows } {
+    let form = "client_id=${a.app_id}&grant_type=authorization_code&code=$code&code_verifier=$verifier&redirect_uri=$REDIRECT"
+    let grant = request("/oauth2/token", "", form)
+    let token = string_field(grant.body, "access_token")
+    if grant.status != 200 || !url_safe(token) { a.message = "Sign-in failed (HTTP ${grant.status}). Check the redirect URI."; return }
+    let me = request("/users/@me", token, "")
+    let name = string_field(me.body, "username")
+    if me.status != 200 || name.is_empty() { a.message = "Profile unavailable (HTTP ${me.status})."; return }
+    let guilds = request("/users/@me/guilds?limit=200", token, "")
+    let .Ok(rows) = try parse_servers(guilds.body) else { a.message = "Server list unavailable (HTTP ${guilds.status})."; return }
+    a.username = move name
+    a.servers = move rows
+    a.message = "Loaded ${a.servers.len()} servers. Personal chat requires additional access."
+}
+
+fn poll_login(mut a: Account) needs { Windows } {
+    if a.listener == INVALID { return }
+    let now = Windows.now()
+    if now >= a.deadline { cancel(mut a); a.message = "Sign-in expired. Try again."; return }
+    if a.peer == INVALID {
+        a.peer = Windows.accept(a.listener, 0, 0)
+        if a.peer == INVALID { return }
+        a.peer_limit = now + 2500
+    }
+    if now >= a.peer_limit { close_peer(mut a); return }
+    let bytes: Vec<u8> = Vec.filled(4096, 0)
+    let n = Windows.recv(a.peer, mut bytes.items.slice_mut(0, 4096), 4096, 0)
+    if n < 0 { return }
+    if n == 0 { close_peer(mut a); return }
+    a.incoming.push(std.text.from_utf8_slice(bytes.view_of()[0..n.to_u64()]) ?? "")
+    if a.incoming.len() > 12288 { close_peer(mut a); return }
+    if !a.incoming.contains("\r\n\r\n") { return }
+    let code = callback(a.incoming, a.state)
+    let reply = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\nReturn to BloodCord to check sign-in. You can close this tab."
+    let _ = Windows.send(a.peer, std.bytes.of_str(reply), reply.len().to_i32(), 0)
+    close_peer(mut a)
+    if code.is_empty() { return }
+    let verifier = a.verifier.clone()
+    cancel(mut a)
+    if code == "!" { a.message = "Authorization declined."; return }
+    exchange(mut a, code, verifier)
+}
+
+
+// Standalone checks use fixed public test vectors, no account and no audio playback.
+fn verify_native() -> u8 needs { Windows } {
+    let v = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+    if challenge(v) != "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM" { return 11 }
+    if random_string().len() != 43 { return 12 }
+    let a = Account { state: "localcheck" }
+    if !bind_listener(mut a) { return 13 }
+    defer { cancel(mut a) }
+    let peer = Windows.socket(2, 1, 6)
+    if peer == INVALID { return 14 }
+    let addr: Vec<u8> = [2,0,207,142,127,0,0,1,0,0,0,0,0,0,0,0]
+    if Windows.dial(peer, addr, 16) != 0 { let _ = Windows.release(peer); return 15 }
+    let denied = "GET /callback?error=access_denied&state=localcheck HTTP/1.1\r\nHost: 127.0.0.1:53134\r\n\r\n"
+    let sent = Windows.send(peer, std.bytes.of_str(denied), denied.len().to_i32(), 0)
+    if sent == denied.len().to_i32() {
+        let until = Windows.now() + 1000
+        while a.listener != INVALID && Windows.now() < until { poll_login(mut a) }
+    }
+    let _ = Windows.release(peer)
+    if a.listener != INVALID || a.message != "Authorization declined." { return 16 }
+    let p = Panel {}
+    refresh_audio(mut p)
+    0
+}
+

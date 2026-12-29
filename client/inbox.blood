@@ -1,0 +1,326 @@
+namespace client
+
+fn title_for(row: std.json.Cursor) -> str {
+    let name = row.str_or("name", "") ?? ""
+    if !name.is_empty() { return move name }
+    let names: Vec<str> = []
+    if (try row.field("recipients")) is .Ok(list) {
+        let users = list
+        loop {
+            let .Some(u) = users.next_elem() ?? Option.None else { break }
+            let nick = u.str_or("username", "") ?? ""
+            if !nick.is_empty() { names.push(move nick) }
+        }
+    }
+    if names.is_empty() { row.str_or("id", "Unknown") ?? "Unknown" } else { std.text.join(names, ", ") }
+}
+
+fn channel_index(s: Model, channel: str) -> u64 {
+    for i in s.live.base..s.rooms.len() {
+        if s.rooms[i].channel == channel { return i }
+    }
+    s.rooms.len()
+}
+
+fn add_channel(mut s: Model, row: std.json.Cursor, server: str, group: str) -> u64 {
+    let id = row.str_or("id", "") ?? ""
+    let kind = row.u64_or("type", 99) ?? 99
+    if !decimal_id(id) { return s.rooms.len() }
+    if kind == 2 && decimal_id(server) {
+        s.live.calls.push(Server { id: move id, name: title_for(row) })
+        return s.rooms.len()
+    }
+    if server.is_empty() {
+        if kind != 1 && kind != 3 { return s.rooms.len() }
+    } else if kind != 0 && kind != 5 { return s.rooms.len() }
+    let index = channel_index(s, id)
+    if index == s.rooms.len() {
+        s.rooms.push(Room { channel: move id, group: group.clone(), server: server.clone(), name: title_for(row) })
+    } else {
+        s.rooms[index].name = title_for(row)
+    }
+    if kind == 1 {
+        if (try row.field("recipients")) is .Ok(users) {
+            let list = users
+            if (list.next_elem() ?? Option.None) is .Some(user) { s.rooms[index].recipient = user.str_or("id", "") ?? ""; s.rooms[index].icon = user_picture(user) }
+        }
+    } else if kind == 3 { s.rooms[index].icon = picture_path("channel-icons", s.rooms[index].channel, row.str_or("icon", "") ?? "") }
+    index
+}
+
+fn read_channels(mut s: Model, raw: str, server: str, group: str) -> u64 fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(raw)
+    let rows = std.json.Cursor.new(bytes)
+    let first = std.u64.MAX
+    loop {
+        let .Some(row) = rows.next_elem()? else { break }
+        let i = add_channel(mut s, row, server, group)
+        if i < s.rooms.len() && first == std.u64.MAX { first = i }
+    }
+    first
+}
+
+fn merge_post(mut r: Room, row: std.json.Cursor, kind: Dispatch) {
+    let id = row.str_or("id", "") ?? ""
+    if !decimal_id(id) || (row.str_or("channel_id", "") ?? "") != r.channel { return }
+    let index = r.ids.len()
+    for i in 0..r.ids.len() {
+        if r.ids[i] == id { index = i; break }
+    }
+    if kind == .MessageDelete {
+        if index < r.ids.len() {
+            r.posts[index] = Post { body: "[Deleted]", author: "Discord", stamp: "" }
+            r.faces[index] = ""
+        }
+        return
+    }
+    let content = row.str_or("content", "") ?? ""
+    let body = if content.is_empty() { "[Attachment or non-text message]" } else { move content }
+    if index < r.ids.len() {
+        if (try row.field("pinned")) is .Ok(_) { r.posts[index].pinned = row.bool_or("pinned", false) ?? false }
+        if kind == .MessageUpdate && (try row.field("content")) is .Ok(_) { r.posts[index].body = move body }
+        return
+    }
+    if kind == .MessageUpdate { return }
+    let stamp = row.str_or("timestamp", "") ?? ""
+    let author = if (try row.field("author")) is .Ok(user) { user.str_or("username", "Unknown") ?? "Unknown" } else { "Unknown" }
+    let post = Post { author: move author, stamp: move stamp, body: move body, pinned: row.bool_or("pinned", false) ?? false }
+    decorate(mut post, row)
+    r.posts.push(move post)
+    let face = if (try row.field("author")) is .Ok(u) { user_picture(u) } else { "" }
+    r.faces.push(move face)
+    r.ids.push(move id)
+    if r.ids.len() > 200 {
+        r.ids = r.ids.slice(1, r.ids.len())
+        r.posts = r.posts.slice(1, r.posts.len())
+        r.faces = r.faces.slice(1, r.faces.len())
+    }
+}
+
+fn load_posts(mut r: Room, raw: str) fails { std.json.Bad } {
+    let data = std.bytes.of_str(raw)
+    let copy = Room { name: "", group: "", channel: r.channel.clone() }
+    let cursor = std.json.Cursor.new(data)
+    loop {
+        let .Some(row) = cursor.next_elem()? else { break }
+        merge_post(mut copy, row, .MessageCreate)
+    }
+    r.ids.clear()
+    r.posts.clear()
+    r.faces.clear()
+    for i in 0..copy.ids.len() {
+        let j = copy.ids.len() - 1 - i
+        r.ids.push(copy.ids[j].clone())
+        r.posts.push(copy.posts[j].clone())
+        r.faces.push(copy.faces[j].clone())
+    }
+    r.unread = false
+}
+
+fn receive_post(mut s: Model, raw: str, kind: Dispatch) {
+    let data = std.bytes.of_str(raw)
+    let .Ok(row) = try std.json.Cursor.new(data).field("d") else { return }
+    let channel_type = row.u64_or("type", 99) ?? 99
+    if (channel_type == 1 || channel_type == 3) && string_field(raw, "t") == "CHANNEL_CREATE" {
+        let _ = add_channel(mut s, row, "", "Discord DMs")
+        return
+    }
+    if kind != .MessageCreate && kind != .MessageUpdate && kind != .MessageDelete { return }
+    let channel = row.str_or("channel_id", "") ?? ""
+    if !decimal_id(channel) { return }
+    let i = channel_index(s, channel)
+    if i == s.rooms.len() {
+        if kind != .MessageCreate || (try row.field("guild_id")) is .Ok(_) { return }
+        let title = if (try row.field("author")) is .Ok(user) { user.str_or("username", channel) ?? channel.clone() } else { channel.clone() }
+        s.rooms.push(Room { group: "Discord DMs", name: move title, channel: channel.clone() })
+    }
+    if (i != s.active || s.live.dm_home) && kind == .MessageCreate { s.rooms[i].unread = true }
+    merge_post(mut s.rooms[i], row, kind)
+}
+
+fn api_failure(r: Response) -> str {
+    match r.status {
+        0 => "Connection failed"
+        401 => "Session expired. Sign in again."
+        403 => "Discord denied access"
+        404 => "Channel unavailable"
+        429 => "Rate limited. Please wait."
+        _ => "Discord error ${r.status}"
+    }
+}
+
+fn show_channel(mut s: Model, i: u64) needs { Windows } {
+    if i >= s.rooms.len() || !decimal_id(s.rooms[i].channel) || s.live.session.is_empty() { return }
+    if s.active != i { s.tab = 0 }
+    s.active = i
+    s.live.dm_home = false
+    s.rooms[i].unread = false
+    if s.rooms[i].server.is_empty() { s.live.calls = []; s.live.guild = "" }
+    s.page = 0
+    s.query = ""
+    s.show_settings = false
+    s.notice = ""
+    let resp = personal_request("/channels/${s.rooms[i].channel}/messages?limit=50", s.live.session, "")
+    if resp.status != 200 { s.notice = api_failure(resp); return }
+    if (try load_posts(mut s.rooms[i], resp.body)) is .Err(_) { s.notice = "Cannot read history" }
+}
+
+fn dm_landing(mut s: Model, resp: Response) {
+    s.live.dm_home = true
+    s.show_settings = false
+    s.live.calls = []
+    s.live.guild = ""
+    s.query = ""
+    s.notice = ""
+    s.live.dm_error = ""
+    if resp.status != 200 { s.live.dm_error = api_failure(resp); return }
+    if (try read_channels(mut s, resp.body, "", "Discord DMs")) is .Err(_) {
+        s.live.dm_error = "Could not read the conversation list."
+    }
+}
+fn inbox(mut s: Model, server: str, group: str) needs { Windows } {
+    if !server.is_empty() {
+        s.live.search_server = server.clone()
+        s.live.search_name = group.clone()
+    } else if s.live.search_server.is_empty() && !s.live.servers.is_empty() {
+        s.live.search_server = s.live.servers[0].id.clone()
+        s.live.search_name = s.live.servers[0].name.clone()
+    }
+    s.live.calls = []
+    if s.live.guild != server { s.live.games = [] }
+    s.live.guild = server.clone()
+    s.live.guild_name = group.clone()
+    let path = if server.is_empty() { "/users/@me/channels" } else { "/guilds/$server/channels" }
+    let resp = personal_request(path, s.live.session, "")
+    if server.is_empty() { dm_landing(mut s, resp); return }
+    let first = if resp.status == 200 { read_channels(mut s, resp.body, server, group) ?? std.u64.MAX } else { std.u64.MAX }
+    if first >= s.rooms.len() {
+        s.live.status = if resp.status == 200 { "No text conversations available." } else { api_failure(resp) }
+        if s.live.dm_home { s.live.dm_error = s.live.status.clone() } else { s.notice = s.live.status.clone() }
+        return
+    }
+    show_channel(mut s, first)
+}
+
+fn lock_reason(r: Response) -> str {
+    if r.body.contains("\"captcha_key\"") || r.body.contains("\"captcha_sitekey\"") { return "CAPTCHA required. Check Discord in your browser." }
+    let bytes = std.bytes.of_str(r.body)
+    let code = std.json.Cursor.new(bytes).u64_or("code", 0) ?? 0
+    if code == 40003 { return "Discord limited new DMs. Check your account in Discord." }
+    if code == 40002 { return "Account verification needed. Check Discord." }
+    match r.status {
+        401 => "Session expired. Check your account in Discord."
+        403 => "Discord denied access. Check permissions and account status."
+        429 => "Rate limited. No requests will be retried."
+        0 => "Delivery uncertain. Check Discord before sending again."
+        _ => if r.status >= 500 { "Discord unavailable. Check delivery before retrying." } else { "" }
+    }
+}
+
+fn check_write(mut l: Live, r: Response) -> bool {
+    let reason = lock_reason(r)
+    if !reason.is_empty() {
+        l.write_lock = move reason
+        l.writes_enabled = false
+        return false
+    }
+    r.status == 200
+}
+
+fn new_dm(mut s: Model) needs { Windows } {
+    if !s.live.write_lock.is_empty() { s.live.dm_error = s.live.write_lock.clone(); return }
+    let id = s.live.pending_dm.trim()
+    if !decimal_id(id) || id == s.live.me { s.live.status = "Enter another user's numeric Discord ID."; s.live.dm_error = s.live.status.clone(); return }
+    for i in 0..s.rooms.len() {
+        if s.rooms[i].recipient == id {
+            s.live.pending_dm = ""
+            show_channel(mut s, i)
+            return
+        }
+    }
+    s.live.dm_error = "No existing conversation. Start new DMs in Discord."
+}
+
+fn message_json(text: str, nonce: str) -> str {
+    let value = std.json.encode(text)
+    "{\"nonce\":\"$nonce\",\"enforce_nonce\":true,\"content\":$value,\"tts\":false,\"allowed_mentions\":{\"parse\":[]}}"
+}
+
+fn accept_send(mut s: Model, i: u64, resp: Response) {
+    if !check_write(mut s.live, resp) {
+        s.notice = if s.live.write_lock.is_empty() { api_failure(resp) } else { s.live.write_lock.clone() }
+        s.live.writes_enabled = false
+        return
+    }
+    let bytes = std.bytes.of_str(resp.body)
+    let row = std.json.Cursor.new(bytes)
+    let channel = row.str_or("channel_id", "") ?? ""
+    if channel != s.rooms[i].channel || !decimal_id(row.str_or("id", "") ?? "") {
+        s.live.write_lock = "Delivery uncertain. Check Discord before sending again."
+        s.notice = s.live.write_lock.clone()
+        s.live.writes_enabled = false
+        return
+    }
+    merge_post(mut s.rooms[i], row, .MessageCreate)
+    s.rooms[i].draft = ""
+    s.page = 0
+    s.query = ""
+    s.notice = ""
+}
+
+
+// READY can supply normalized recipients separately from the private channels.
+fn ready_inbox(mut s: Model, raw: str) -> u64 {
+    let bytes = std.bytes.of_str(raw)
+    let .Ok(payload) = try std.json.Cursor.new(bytes).field("d") else { return std.u64.MAX }
+    let names = Map.new<str, str>()
+    let portraits = Map.new<str, str>()
+    if (try payload.field("users")) is .Ok(list) {
+        let users = list
+        loop {
+            let .Some(u) = users.next_elem() ?? Option.None else { break }
+            let id = u.str_or("id", "") ?? ""
+            let name = u.str_or("username", "") ?? ""
+            if decimal_id(id) && !name.is_empty() {
+                let _ = portraits.insert(id.clone(), user_picture(u))
+                let _ = names.insert(move id, move name)
+            }
+        }
+    }
+    if (try payload.field("relationships")) is .Ok(relations) {
+        s.live.friends = []
+        let items = relations
+        loop {
+            let .Some(rel) = items.next_elem() ?? Option.None else { break }
+            if (rel.u64_or("type", 0) ?? 0) != 1 { continue }
+            let id = rel.str_or("id", "") ?? ""
+            if !decimal_id(id) || id == s.live.me { continue }
+            let name = id.clone()
+            if names.get_view(id) is .Some(nick) { name = nick.to_owned() }
+            if (try rel.field("user")) is .Ok(user) { name = user.str_or("username", name) ?? name.clone() }
+            s.live.friends.push(Server { id: move id, name: move name })
+        }
+    }
+    let .Ok(rows) = try payload.field("private_channels") else { return std.u64.MAX }
+    let first = std.u64.MAX
+    loop {
+        let .Some(row) = rows.next_elem() ?? Option.None else { break }
+        let i = add_channel(mut s, row, "", "Discord DMs")
+        if i >= s.rooms.len() { continue }
+        if first == std.u64.MAX { first = i }
+        if s.rooms[i].name != s.rooms[i].channel { continue }
+        let .Ok(ids) = try row.field("recipient_ids") else { continue }
+        let participants: Vec<str> = []
+        loop {
+            let .Some(person) = ids.next_elem() ?? Option.None else { break }
+            let id = person.as_str() ?? ""
+            if (row.u64_or("type", 0) ?? 0) == 1 {
+                s.rooms[i].recipient = id.clone()
+                if portraits.get_view(id) is .Some(icon) { s.rooms[i].icon = icon.to_owned() }
+            }
+            if names.get_view(id) is .Some(name) { participants.push(name.to_owned()) }
+        }
+        if !participants.is_empty() { s.rooms[i].name = std.text.join(participants, ", ") }
+    }
+    first
+}

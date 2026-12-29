@@ -1,0 +1,140 @@
+namespace client
+
+// Narrow port of the Phoenix Gateway opcode and dispatch handling.
+// See PHOENIX-LICENSE.txt. No OAuth bearer is passed to the Gateway.
+@derive(Copy)
+pub struct Gateway {
+    interval_ms: u64 = 0
+    seq: u64 = 0
+    acknowledged: bool = true
+    ready: bool = false
+    resume: bool = false
+}
+
+@derive(Eq, Copy)
+pub enum Dispatch {
+    Hello
+    Ready
+    Heartbeat
+    Ack
+    Reconnect
+    Reset
+    MessageCreate
+    MessageUpdate
+    MessageDelete
+    VoiceState
+    VoiceServer
+    Members
+    Presence
+    StreamServer
+    Supplemental
+    StreamCreate
+    StreamDelete
+    Other
+}
+
+fn dispatch(mut g: Gateway, raw: str) -> Dispatch fails { std.json.Bad } {
+    let data = std.bytes.of_str(raw)
+    let packet = std.json.Cursor.new(data)
+    let op = packet.field("op")?.as_u64()?
+    match op {
+        10 => {
+            g.interval_ms = packet.field("d")?.field("heartbeat_interval")?.as_u64()?
+            g.acknowledged = true
+            .Hello
+        }
+        1 => .Heartbeat
+        11 => { g.acknowledged = true; .Ack }
+        7 => { g.resume = g.ready; g.ready = false; .Reconnect }
+        9 => {
+            let resume = packet.bool_or("d", false)?
+            g.ready = false
+            g.resume = resume
+            if !resume { g.seq = 0 }
+            .Reset
+        }
+        0 => {
+            let name = packet.field("t")?.as_str()?
+            if name == "VOICE_SERVER_UPDATE" {
+                let sn = packet.u64_or("s", 0) ?? 0
+                if sn > g.seq { g.seq = sn }
+                return .VoiceServer
+            }
+            let seq = packet.field("s")?.as_u64()?
+            if seq <= g.seq && g.seq != 0 { return .Other }
+            g.seq = seq
+            match name {
+                "READY" => { g.ready = true; .Ready }
+                "RESUMED" => { g.ready = true; g.resume = false; .Ready }
+                "MESSAGE_CREATE" => .MessageCreate
+                "MESSAGE_UPDATE" => .MessageUpdate
+                "MESSAGE_DELETE" => .MessageDelete
+                "PRESENCE_UPDATE" => .Presence
+                "GUILD_MEMBERS_CHUNK" => .Members
+                "STREAM_SERVER_UPDATE" => .StreamServer
+                "READY_SUPPLEMENTAL" => .Supplemental
+                "VOICE_STATE_UPDATE" => .VoiceState
+                "STREAM_CREATE" => .StreamCreate
+                "STREAM_DELETE" => .StreamDelete
+                _ => .Other
+            }
+        }
+        _ => .Other
+    }
+}
+
+fn beat(mut g: Gateway) -> str {
+    if !g.acknowledged { g.ready = false; return "" }
+    g.acknowledged = false
+    if g.seq == 0 { "{\"op\":1,\"d\":null}" } else { "{\"op\":1,\"d\":${g.seq} }" }
+}
+
+fn read_event(ws: u64) -> str needs { Windows } {
+    let data: Vec<u8> = Vec.filled(8192, 0)
+    let body = std.bytes.Bytes.new()
+    loop {
+        let n: u32 = 0
+        let kind: u32 = 0
+        if Windows.ws_read(ws, mut data.items.slice_mut(0, 8192), 8192, mut n, mut kind) != 0 { return "" }
+        if kind != 2 && kind != 3 { return "" }
+        body.push_bytes(data.view_of()[0..n.to_u64()])
+        if body.len() > 16777216 { return "" }
+        if kind == 2 { break }
+    }
+    body.to_str() ?? ""
+}
+
+// Connectivity diagnostic only. Fetch discovery, negotiate TLS, receive HELLO,
+// verify the public heartbeat exchange and disconnect before IDENTIFY.
+fn check_gateway() -> u8 needs { Windows } {
+    let discovery = request("/gateway", "", "")
+    if discovery.status != 200 { return 21 }
+    let url = string_field(discovery.body, "url")
+    if url != "wss://gateway.discord.gg" && url != "wss://gateway.discord.gg/" { return 22 }
+    let session = Windows.http(wide_ascii("BloodCord/0.6"), 4, 0, 0, 0)
+    if session == 0 { return 23 }
+    defer { let _ = Windows.close(session) }
+    if Windows.timeouts(session, 4000, 4000, 5000, 6000) == 0 { return 24 }
+    let host = Windows.connect(session, wide_ascii("gateway.discord.gg"), 443, 0)
+    if host == 0 { return 25 }
+    defer { let _ = Windows.close(host) }
+    let req = Windows.request(host, wide_ascii("GET"), wide_ascii("/?v=10&encoding=json"), 0, 0, 0, 0x00800000)
+    if req == 0 { return 26 }
+    defer { let _ = Windows.close(req) }
+    let never: u32 = 0
+    if Windows.option(req, 88, mut never, 4) == 0 || Windows.upgrade(req, 114, 0, 0) == 0 { return 27 }
+    if Windows.post(req, wide_ascii(""), 0, terminated(""), 0, 0, 0) == 0 || Windows.receive(req, 0) == 0 { return 28 }
+    let ws = Windows.websocket(req, 0)
+    if ws == 0 { return 29 }
+    defer { let _ = Windows.close(ws) }
+    defer { let _ = Windows.shutdown(ws, 1000, 0, 0) }
+    let g = Gateway {}
+    let hello = dispatch(mut g, read_event(ws)) ?? Dispatch.Other
+    if hello != .Hello || g.interval_ms == 0 { return 30 }
+    let ping = beat(mut g)
+    if Windows.ws_send(ws, 2, std.bytes.of_str(ping), ping.len().to_u32()) != 0 { return 31 }
+    let ack = dispatch(mut g, read_event(ws)) ?? Dispatch.Other
+    if ack != .Ack { return 32 }
+    0
+}
+

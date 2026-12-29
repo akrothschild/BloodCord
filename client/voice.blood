@@ -1,0 +1,303 @@
+namespace client
+
+// Slots 0, 1 and 2 have independent RTC credentials and lifetimes.
+pub struct LinkState {
+    key: str = ""
+    owner: str = ""
+    server: str = ""
+    endpoint: str = ""
+    token: str = ""
+    deadline: u64 = 0
+    phase: u32 = 0
+}
+pub struct Voice {
+    pinged: bool = false
+    attempted: bool = false
+    guild: str = ""
+    channel: str = ""
+    name: str = ""
+    session: str = ""
+    muted: bool = true
+    restricted: bool = false
+    deaf: bool = false
+    confirm: bool = false
+    links: Vec<LinkState> = []
+}
+pub struct Speaker { id: str, channel: str, name: str }
+pub enum MediaCmd {
+    Join { guild: str, channel: str, name: str }
+    Leave
+    Mute
+    Deafen
+    Offer
+    Cancel
+    Share
+    Watch { id: str }
+    Stop { slot: u32 }
+}
+fn voice_packet(c: Voice, leave: bool) -> str {
+    let guild = if c.guild.is_empty() { "null" } else { "\"${c.guild}\"" }
+    let ch = if leave { "null" } else { "\"${c.channel}\"" }
+    let mic = if c.muted || leave { "true" } else { "false" }
+    let ears = if c.deaf && !leave { "true" } else { "false" }
+    "{\"op\":4,\"d\":{\"guild_id\":$guild,\"channel_id\":$ch,\"self_mute\":$mic,\"self_deaf\":$ears,\"self_video\":false}}"
+}
+fn stream_key(c: Voice, id: str) -> str {
+    if c.guild.is_empty() { "call:${c.channel}:$id" } else { "guild:${c.guild}:${c.channel}:$id" }
+}
+fn stop_link(mut l: Live, slot: u32) needs { Windows } {
+    let i = slot.to_u64()
+    if i == 0 || i >= l.voice.links.len() { return }
+    let _ = Windows.media_stop(slot)
+    let key = l.voice.links[i].key.clone()
+    l.voice.links[i] = LinkState {}
+    if !key.is_empty() && l.ws != 0 { let _ = send_ws(l.ws, "{\"op\":19,\"d\":{\"stream_key\":\"$key\"}}") }
+}
+fn stop_voice(mut l: Live, notify: bool) needs { Windows } {
+    if l.voice.channel.is_empty() { return }
+    let _ = Windows.media_stop(0)
+    if notify && l.ws != 0 {
+        stop_link(mut l, 1)
+        stop_link(mut l, 2)
+        let _ = send_ws(l.ws, voice_packet(l.voice, true))
+    }
+    l.voice = Voice { deaf: l.voice.deaf }
+}
+fn join_state(guild: str, room: Server, me: str, now: u64) -> Voice {
+    let channel = room.id
+    let name = room.name
+    let server = if guild.is_empty() { channel.clone() } else { guild.clone() }
+    let first = LinkState { key: channel.clone(), owner: me.clone(), server: move server, deadline: now + 20000 }
+    Voice { guild: guild.clone(), channel: channel.clone(), name: name.clone(), links: [move first, LinkState {}, LinkState {}] }
+}
+fn media_command(mut l: Live, move cmd: MediaCmd) needs { Windows } {
+    l.feedback = ""
+    if cmd is .Leave { stop_voice(mut l, true); return }
+    if cmd is .Mute || cmd is .Deafen {
+        if cmd is .Deafen {
+            l.voice.deaf = !l.voice.deaf
+            if l.voice.deaf { l.voice.muted = true }
+        } else {
+            if l.voice.restricted { l.feedback = "Muted by server"; return }
+            if l.voice.deaf { l.feedback = "Turn sound on before unmuting"; return }
+            l.voice.muted = !l.voice.muted
+        }
+        if l.voice.channel.is_empty() {
+            l.feedback = if l.voice.deaf { "Sound off" } else if l.voice.muted { "Join muted" } else { "Mic on for next call" }
+            return
+        }
+        if l.voice.links[0].phase >= 2 && !apply_audio(l.voice, l.voice.links[0].phase) {
+            stop_voice(mut l, true)
+            l.feedback = "Audio startup failed"
+            return
+        }
+        if !send_ws(l.ws, voice_packet(l.voice, false)) { stop_voice(mut l, false); l.feedback = "Voice update failed" }
+        return
+    }
+    if !l.gateway.ready || l.ws == 0 { l.feedback = "Connect the Gateway first"; return }
+    if cmd is .Join { guild, channel, name } {
+        if !l.voice.channel.is_empty() || !decimal_id(channel) || !decimal_id(l.me) || (!guild.is_empty() && !decimal_id(guild)) { return }
+        let muted = l.voice.muted
+        let deaf = l.voice.deaf
+        l.voice = join_state(guild, Server { id: channel.clone(), name: name.clone() }, l.me, Windows.now())
+        l.voice.muted = muted
+        l.voice.deaf = deaf
+        if !send_ws(l.ws, voice_packet(l.voice, false)) { stop_voice(mut l, false); l.feedback = "Could not join voice" }
+        return
+    }
+    if l.voice.channel.is_empty() || l.voice.links[0].phase < 2 { return }
+    if cmd is .Stop { slot } { stop_link(mut l, slot); return }
+    if cmd is .Offer { l.voice.confirm = true; return }
+    if cmd is .Cancel { l.voice.confirm = false; return }
+    let i: u64 = 1
+    let owner = l.me.clone()
+    let packet = ""
+    if cmd is .Watch { id } {
+        if !decimal_id(id) || id == l.me { return }
+        i = 2
+        owner = id.clone()
+        let key = stream_key(l.voice, id)
+        packet = "{\"op\":20,\"d\":{\"stream_key\":\"$key\"}}"
+    } else if cmd is .Share && l.voice.confirm && !l.voice.guild.is_empty() {
+        l.voice.confirm = false
+        packet = "{\"op\":18,\"d\":{\"type\":\"guild\",\"guild_id\":\"${l.voice.guild}\",\"channel_id\":\"${l.voice.channel}\",\"preferred_region\":null}}"
+    } else { return }
+    if !l.voice.links[i].key.is_empty() { return }
+    let key = stream_key(l.voice, owner)
+    if !send_ws(l.ws, packet) { l.feedback = "Stream request failed"; return }
+    l.voice.links[i] = LinkState { key: move key, owner: move owner, deadline: Windows.now() + 20000 }
+}
+
+fn speaker_state(mut l: Live, row: std.json.Cursor) {
+    let id = row.str_or("user_id", "") ?? ""
+    if !decimal_id(id) || id == l.me { return }
+    let channel = row.str_or("channel_id", "") ?? ""
+    let streaming = (row.bool_or("self_stream", false) ?? false) && decimal_id(channel)
+    let pos = l.speakers.len()
+    for i in 0..l.speakers.len() {
+        if l.speakers[i].id == id { pos = i; break }
+    }
+    for j in 0..l.members.len() {
+        if l.members[j].id == id {
+            if (try l.members.remove(j)) is .Err(_) { return }
+            break
+        }
+    }
+    if decimal_id(channel) && l.members.len() < 512 {
+        if (try row.field("member")) is .Ok(m) {
+            if (try m.field("user")) is .Ok(u) {
+                let display = u.str_or("username", "") ?? ""
+                if !display.is_empty() { l.members.push(Server { id: id.clone(), name: move display, icon: channel.clone() }) }
+            }
+        }
+    }
+    if !streaming {
+        if pos < l.speakers.len() { if (try l.speakers.remove(pos)) is .Err(_) { return } }
+        return
+    }
+    let name = id.clone()
+    if (try row.field("member")) is .Ok(member) {
+        if (try member.field("user")) is .Ok(user) { name = user.str_or("username", id) ?? id.clone() }
+    }
+    let speaker = Speaker { id: move id, channel: move channel, name: move name }
+    if pos == l.speakers.len() { l.speakers.push(move speaker) } else { l.speakers[pos] = move speaker }
+}
+fn scan_speakers(mut l: Live, data: std.json.Cursor) {
+    let .Ok(groups) = try data.field("guilds") else { return }
+    let rows = groups
+    loop {
+        let .Some(group) = rows.next_elem() ?? Option.None else { break }
+        let .Ok(states) = try group.field("voice_states") else { continue }
+        let people = states
+        loop {
+            let .Some(person) = people.next_elem() ?? Option.None else { break }
+            if (person.bool_or("self_stream", false) ?? false) || (try person.field("member")) is .Ok(_) { speaker_state(mut l, person) }
+        }
+    }
+}
+fn voice_event(mut l: Live, kind: Dispatch, raw: str) needs { Windows } {
+    if kind != .VoiceState && kind != .VoiceServer && kind != .StreamCreate && kind != .StreamDelete && kind != .StreamServer && kind != .Ready && kind != .Supplemental { return }
+    let data = std.bytes.of_str(raw)
+    let .Ok(row) = try std.json.Cursor.new(data).field("d") else { return }
+    if kind == .Ready || kind == .Supplemental { scan_speakers(mut l, row); return }
+    if kind == .VoiceState && (row.str_or("user_id", "") ?? "") != l.me { speaker_state(mut l, row); return }
+    if l.voice.channel.is_empty() { return }
+    if kind == .VoiceState {
+        let session = row.str_or("session_id", "") ?? ""
+        if (row.str_or("channel_id", "") ?? "") != l.voice.channel || (!l.voice.session.is_empty() && l.voice.session != session) {
+            stop_voice(mut l, false)
+            return
+        }
+        // A server mute must not leave the local microphone running.
+        l.voice.restricted = (row.bool_or("mute", false) ?? false) || (row.bool_or("suppress", false) ?? false)
+        if !l.voice.muted && l.voice.restricted {
+            l.voice.muted = true
+            if Windows.media_audio(1, if l.voice.deaf { 1 } else { 0 }) == 0 { stop_voice(mut l, true); return }
+        }
+        l.voice.session = move session
+        return
+    }
+    let i: u64 = 0
+    if kind == .VoiceServer {
+        let guild = row.str_or("guild_id", "") ?? ""
+        if guild.is_empty() {
+            let numeric = row.u64_or("guild_id", 0) ?? 0
+            if numeric > 0 { guild = "$numeric" }
+        }
+        if guild != l.voice.guild { return }
+        if l.voice.guild.is_empty() && (row.str_or("channel_id", "") ?? "") != l.voice.channel { return }
+    } else {
+        let key = row.str_or("stream_key", "") ?? ""
+        if key.is_empty() { return }
+        if key == l.voice.links[1].key { i = 1 } else if key == l.voice.links[2].key { i = 2 } else { return }
+        if kind == .StreamDelete { let _ = Windows.media_stop(i.to_u32()); l.voice.links[i] = LinkState {}; return }
+        if kind == .StreamCreate {
+            l.voice.links[i].server = row.str_or("rtc_server_id", "") ?? ""
+            return
+        }
+    }
+    let endpoint = row.str_or("endpoint", "") ?? ""
+    if l.voice.links[i].phase != 0 && !endpoint.is_empty() && endpoint == l.voice.links[i].endpoint { return }
+    if endpoint.is_empty() || l.voice.links[i].phase != 0 {
+        if i == 0 { stop_voice(mut l, true) } else { stop_link(mut l, i.to_u32()) }
+        l.feedback = "Media server changed · retry"
+        return
+    }
+    l.voice.links[i].endpoint = move endpoint
+    l.voice.links[i].token = row.str_or("token", "") ?? ""
+}
+fn start_rtc(c: Voice, me: str, i: u64) -> u32 needs { Windows } {
+    let link = c.links[i]
+    let endpoint = std.bytes.of_str(link.endpoint)
+    let session = std.bytes.of_str(c.session)
+    let token = std.bytes.of_str(link.token)
+    Windows.media_start(i.to_u32(), std.num.parse_u64(c.channel) ?? 0, std.num.parse_u64(link.server) ?? 0, std.num.parse_u64(me) ?? 0, std.num.parse_u64(link.owner) ?? 0, endpoint, endpoint.len(), session, session.len(), token, token.len())
+}
+fn join_failure(c: Voice, reason: u32) -> str {
+    if c.links[0].phase == 0 {
+        if c.attempted {
+            if reason == 7 { return "Voice host rejected" }
+            if reason == 9 { return "Unexpected voice URL path" }
+            if reason == 11 { return "Invalid voice authority" }
+            if reason == 12 { return "Unsupported voice protocol" }
+            if reason == 10 { return "Voice port or label invalid" }
+            if reason == 8 { return "Audio startup failed" }
+            return "Media setup failed"
+        }
+        if c.session.is_empty() && c.links[0].endpoint.is_empty() { return "No voice join response" }
+        if c.session.is_empty() { return "No voice session received" }
+        if c.links[0].token.is_empty() { return "No voice server received" }
+        return "Media setup failed"
+    }
+    if reason >= 4000 && reason < 5000 { return "Voice closed · $reason" }
+    match reason {
+        1 => "Voice WebSocket failed"
+        2 => "Voice connection timed out"
+        3 => "Voice network error"
+        4 => "Voice encryption error"
+        5 => "Voice worker stopped"
+        6 => "Voice server reconnecting"
+        _ => "Voice disconnected"
+    }
+}
+fn apply_audio(c: Voice, phase: u32) -> bool needs { Windows } {
+    Windows.media_audio(if c.muted || phase < 4 { 1 } else { 0 }, if c.deaf { 1 } else { 0 }) != 0
+}
+fn media_tick(mut l: Live) needs { Windows } {
+    if l.voice.channel.is_empty() { return }
+    if !l.voice.pinged && !l.voice.session.is_empty() && l.voice.links[0].phase == 0 && l.voice.links[0].token.is_empty() && Windows.now() + 16000 >= l.voice.links[0].deadline {
+        l.voice.pinged = true
+        let _ = send_ws(l.ws, "{\"op\":5,\"d\":null}")
+    }
+    for i in 0..3 {
+        if l.voice.links[i].key.is_empty() { continue }
+        let phase: u32 = 0
+        if l.voice.links[i].phase != 0 {
+            phase = Windows.media_status(i.to_u32())
+        } else if !l.voice.session.is_empty() && decimal_id(l.voice.links[i].server) && !l.voice.links[i].token.is_empty() {
+            if i == 0 { l.voice.attempted = true }
+            phase = start_rtc(l.voice, l.me, i)
+            l.voice.links[i].token = ""
+            if i == 1 && phase != 0 {
+                let key = l.voice.links[i].key.clone()
+                if !send_ws(l.ws, "{\"op\":22,\"d\":{\"stream_key\":\"$key\",\"paused\":false}}") { phase = 0 }
+            }
+        } else if Windows.now() < l.voice.links[i].deadline { continue }
+        if phase == 0 {
+            if i == 0 {
+                l.feedback = join_failure(l.voice, Windows.media_error())
+                stop_voice(mut l, true)
+                return
+            }
+            stop_link(mut l, i.to_u32())
+            l.feedback = "Stream ended"
+        } else {
+            if i == 0 && phase >= 2 && phase != l.voice.links[i].phase && !apply_audio(l.voice, phase) {
+                stop_voice(mut l, true)
+                l.feedback = "Voice audio failed"
+                return
+            }
+            l.voice.links[i].phase = phase
+        }
+    }
+}

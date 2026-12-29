@@ -1,0 +1,137 @@
+namespace client
+
+pub struct Live {
+    write_lock: str = ""
+    next_send: u64 = 0
+    writes_enabled: bool = false
+    photo: str = ""
+    images: Vec<Portrait> = []
+    sent_at: u64 = 0
+    latency: u64 = 0
+    games: Vec<Server> = []
+    members: Vec<Server> = []
+    me: str = ""
+    voice: Voice = Voice {}
+    speakers: Vec<Speaker> = []
+    calls: Vec<Server> = []
+    guild: str = ""
+    guild_name: str = ""
+    feedback: str = ""
+    session: str = ""
+    username: str = ""
+    status: str = "Disconnected"
+    ws: u64 = 0
+    generation: u64 = 0
+    gateway: Gateway = Gateway {}
+    next_beat: u64 = 0
+    base: u64 = 0
+    servers: Vec<Server> = []
+    tick: bool = false
+    pending_dm: str = ""
+    dm_home: bool = false
+    dm_error: str = ""
+    friends: Vec<Server> = []
+    results: Vec<Server> = []
+    search_server: str = ""
+    search_name: str = ""
+    nonce: u64 = 0
+    waiting: bool = false
+    search_until: u64 = 0
+}
+
+pub enum LiveAction {
+    Media { cmd: MediaCmd }
+    Login
+    Logout
+    Connect
+    Tick { generation: u64 }
+    History
+    Server { index: u64 }
+    Recipient { value: str }
+    StartDM
+    Friend { id: str }
+    Inbox
+}
+fn clear_live(mut s: Model) {
+    if s.live.base > 0 && s.live.base <= s.rooms.len() {
+        s.rooms = s.rooms.slice(0, s.live.base)
+    }
+    let generation = s.live.generation + 1
+    s.live = Live { generation }
+    s.profile = false
+    s.active = 0
+    s.query = ""
+    s.page = 0
+    s.notice = ""
+    s.show_settings = true
+}
+
+fn start_session(mut s: Model, jobs: std.sync.Channel<Socket>) needs { Windows } {
+    if !s.live.session.is_empty() { return }
+    sign_in(mut s.live)
+    if s.live.session.is_empty() { return }
+    s.live.base = s.rooms.len()
+    let me = personal_request("/users/@me", s.live.session, "")
+    if me.status != 200 {
+        clear_live(mut s)
+        s.live.status = api_failure(me)
+        return
+    }
+    s.live.me = string_field(me.body, "id")
+    let profile = std.bytes.of_str(me.body)
+    s.live.photo = user_picture(std.json.Cursor.new(profile))
+    s.live.username = string_field(me.body, "username")
+    let guilds = personal_request("/users/@me/guilds?limit=200", s.live.session, "")
+    if guilds.status == 200 { s.live.servers = parse_servers(guilds.body) ?? [] }
+    connect_live(mut s.live, jobs)
+    inbox(mut s, "", "Discord DMs")
+}
+
+fn online(mut s: Model, move action: LiveAction, jobs: std.sync.Channel<Socket>, events: std.sync.Channel<Frame>, mut cmds: ui.Cmds<Event>) needs { Windows } {
+    if !(action is .Tick { .. }) { s.profile = false }
+    if action is .Login {
+        start_session(mut s, jobs)
+    } else if !s.live.session.is_empty() {
+        match move action {
+            .Media { cmd } => media_command(mut s.live, move cmd)
+            .Login => ()
+            .Logout => {
+                disconnect(mut s.live)
+                let reply = personal_request("/auth/logout", s.live.session, "{}")
+                clear_live(mut s)
+                if reply.status != 204 && reply.status != 200 { s.live.status = "Cleared locally. Server logout unconfirmed." }
+            }
+            .Connect => connect_live(mut s.live, jobs)
+            .Tick { generation } => {
+                if generation != s.live.generation { return }
+                s.live.tick = false
+                poll_live(mut s, events)
+                if s.live.waiting && (s.live.ws == 0 || Windows.now() >= s.live.search_until) {
+                    s.live.waiting = false
+                    s.live.dm_error = "Member search timed out. Friends and conversations are still available."
+                }
+                media_tick(mut s.live)
+            }
+            .History => { let i = s.active; show_channel(mut s, i) }
+            .Inbox => inbox(mut s, "", "Discord DMs")
+            .Recipient { value } => {
+                s.live.pending_dm = move value
+                s.live.dm_error = ""
+                s.live.results = []
+                s.live.waiting = false
+            }
+            .StartDM => search_people(mut s)
+            .Friend { id } => { s.live.pending_dm = move id; new_dm(mut s) }
+            .Server { index } => {
+                if index < s.live.servers.len() {
+                    let server = s.live.servers[index].clone()
+                    inbox(mut s, server.id, server.name)
+                }
+            }
+        }
+    }
+    if !s.live.tick && s.live.ws != 0 {
+        s.live.tick = true
+        cmds.after(std.time.Duration { ns: 250000000 }, .Online { action: .Tick { generation: s.live.generation } })
+    }
+}

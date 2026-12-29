@@ -1,0 +1,285 @@
+namespace client
+
+priv const INK: u32 = 0xf2f3f5
+priv const MUTED: u32 = 0xa5a9b5
+priv const PANEL: u32 = 0x111116
+priv const CHAT: u32 = 0x141419
+priv const ACCENT: u32 = 0xb52539
+
+fn rgb(code: u32) -> ui.Color { ui.Color.from_rgb(code, 1.0) }
+fn fill(code: u32) -> ui.Style { ui.Style { bg: .Some(rgb(code)) } }
+fn ink(code: u32, size: f32, face: u8) -> ui.Style {
+    ui.Style { color: .Some(rgb(code)), font: ui.Font.sized(size, face) }
+}
+
+fn label(mut v: ui.View<Event>, value: str, code: u32, size: f32, face: u8) {
+    let st = v.style(ink(code, size, face))
+    v.label_styled(value, st)
+}
+
+fn action(mut v: ui.View<Event>, key: str, title: str, bg: u32, move event: Event) {
+    let st = v.style(ui.Style {
+        bg: .Some(rgb(bg)), hover_bg: .Some(rgb(0x88303c)), radius: 7.0,
+        pad: ui.Insets.xy(12.0, 7.0), ..ink(INK, 13.0, 2)
+    })
+    v.button_styled(key, title, st, move event)
+}
+
+fn tint(name: str) -> u32 {
+    if name.is_empty() { return 0xff8292 }
+    match name.byte(0) % 4 {
+        0 => 0xc3b2fb
+        1 => 0x7ddfc7
+        2 => 0xff8190
+        _ => 0xe9b580
+    }
+}
+
+fn avatar(mut v: ui.View<Event>, name: str, size: f32) {
+    let bg = v.style(ui.Style { radius: size / 2.0, ..fill(tint(name)) })
+    v.col("avatar-$name", ui.Box { w: .Fixed { pt: size }, h: .Fixed { pt: size }, align: .Center, justify: .Center, style: bg }) { mut v =>
+        let end = if name.is_empty() { 0 } else if name.byte(0) < 128 { 1 } else if name.byte(0) < 224 { 2 } else if name.byte(0) < 240 { 3 } else { 4 }
+        let initial = if end == 0 { "?" } else { name[0..end].clone() }
+        label(mut v, initial, 0x23242b, 15.0, 3)
+    }
+}
+
+fn navigation(s: Model, mut v: ui.View<Event>) {
+    let group = if s.live.dm_home { "Discord DMs" } else { s.rooms[s.active].group.clone() }
+    let rail = v.style(fill(0x0d0d11))
+    v.scroll("servers", ui.Box { w: .Fixed { pt: 72.0 }, h: .Fill, gap: 10.0, pad: ui.Insets.xy(12.0, 14.0), style: rail }) { mut v =>
+        if !s.live.session.is_empty() {
+            let st = v.style(ui.Style { radius: 14.0, bg: .Some(rgb(0x8a2031)), hover_bg: .Some(rgb(ACCENT)), ..ink(INK, 14.0, 3) })
+            glyph(mut v, s, "my-dms", 0, "Direct messages", 44.0, .Online { action: .Inbox })
+            for j in 0..s.live.servers.len() {
+                let name = s.live.servers[j].name
+                let take = name.floor_char_boundary(std.num.min(1, name.len()))
+                let short = if take == 0 { "S${j + 1}" } else { name[0..take].clone() }
+                let icon = photo_id(s.live, s.live.servers[j].icon)
+                if icon.is_none() {
+                    v.button_box("my-server-$j", short, .Fixed { pt: 46.0 }, .Fixed { pt: 46.0 }, st, .Online { action: .Server { index: j } })
+                } else {
+                    show_photo(mut v, "my-server-$j", icon, 46.0)
+                    v.on_click(.Online { action: .Server { index: j } })
+                }
+            }
+        }
+    }
+    let panel = v.style(fill(PANEL))
+    v.col("side", ui.Box { w: .Fixed { pt: 232.0 }, h: .Fill, style: panel }) { mut v =>
+        v.row("title", ui.Box { h: .Fixed { pt: 56.0 }, pad: ui.Insets.xy(18.0, 0.0), align: .Center }) { mut v =>
+            if !s.live.dm_home && !s.rooms[s.active].server.is_empty() {
+                for server in s.live.servers {
+                    if server.id == s.rooms[s.active].server {
+                        let badge = photo_id(s.live, server.icon)
+                        if !badge.is_none() { show_photo(mut v, "guild-badge", badge, 32.0); v.spacer("gap", .Fixed { pt: 10.0 }, .Hug) }
+                        break
+                    }
+                }
+            }
+            label(mut v, group, INK, 16.0, 3)
+        }
+        let dm = group == "Discord DMs"
+        v.scroll("channels-$group", ui.Box { h: .Fill, gap: 5.0, pad: ui.Insets.all(12.0) }) { mut v =>
+            label(mut v, if dm { "DIRECT MESSAGES" } else { "TEXT CHANNELS" }, MUTED, 11.0, 3)
+            for i in s.live.base..s.rooms.len() {
+                if s.rooms[i].group != group { continue }
+                if s.live.dm_home {
+                    if s.rooms[i].channel.is_empty() || !s.rooms[i].server.is_empty() { continue }
+                } else if s.rooms[i].server != s.rooms[s.active].server || s.rooms[i].channel.is_empty() != s.rooms[s.active].channel.is_empty() { continue }
+                let active = !s.live.dm_home && i == s.active
+                let st = v.style(ui.Style {
+                    radius: 6.0, bg: .Some(rgb(if active { 0x441d26 } else { PANEL })),
+                    hover_bg: .Some(rgb(0x313239))
+                })
+                v.row("channel-$i", ui.Box { h: .Fixed { pt: 39.0 }, align: .Center, gap: 10.0, pad: ui.Insets.xy(10.0, 0.0), style: st }) { mut v =>
+                    let face = photo_id(s.live, s.rooms[i].icon)
+                    if dm && !face.is_none() { show_photo(mut v, "picture", face, 28.0) }
+                    else { label(mut v, if dm { "@" } else { "#" }, MUTED, 19.0, 1) }
+                    label(mut v, s.rooms[i].name, if s.rooms[i].unread { 0x68d7bd } else if active { INK } else { MUTED }, 15.0, 2)
+                }
+                v.on_click(.Pick { id: i })
+            }
+            if !s.live.dm_home || !s.live.voice.channel.is_empty() || !s.live.calls.is_empty() { voice_list(s, mut v) }
+        }
+        voice_panel(s.live, mut v)
+    }
+}
+
+fn dm_view(s: Model, mut v: ui.View<Event>) {
+    let input = v.style(ui.Style { bg: .Some(rgb(0x191a1e)), radius: 7.0, pad: ui.Insets.xy(12.0, 7.0), ..ink(INK, 14.0, 0) })
+    v.col("inbox", ui.Box { h: .Fill, gap: 16.0, pad: ui.Insets.all(24.0) }) { mut v =>
+        v.row("dm-header", ui.Box { align: .Center }) { mut v =>
+            label(mut v, "Direct Messages", INK, 20.0, 3)
+            v.spacer("gap", .Fill, .Hug)
+            action(mut v, "reload", "Refresh", 0x25252e, .Online { action: .Inbox })
+        }
+        v.row("new-dm", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+            v.field("user-id", "Search by name or user ID", s.live.pending_dm, ui.FieldSpec { style: input }) { move value =>
+                Event.Online { action: .Recipient { value: move value } }
+            }
+            v.on_key(.Enter, ui.Mods {}, .Online { action: .StartDM })
+            action(mut v, "open", if decimal_id(s.live.pending_dm.trim()) { "Open DM" } else { "Search" }, ACCENT, .Online { action: .StartDM })
+        }
+        let q = fold_name(s.live.pending_dm.trim())
+        if !s.live.search_name.is_empty() { label(mut v, "Search members of ${s.live.search_name} · select a server to change", MUTED, 13.0, 0) }
+        if !s.live.dm_error.is_empty() { label(mut v, s.live.dm_error, 0xffb08a, 14.0, 2) }
+        v.scroll("dm-list", ui.Box { h: .Fill, gap: 10.0 }) { mut v =>
+            for j in 0..s.live.results.len() {
+                let person = s.live.results[j]
+                action(mut v, "match-$j", "Open DM · ${person.name}", ACCENT, .Online { action: .Friend { id: person.id.clone() } })
+            }
+            let found = false
+            for i in s.live.base..s.rooms.len() {
+                if !s.rooms[i].server.is_empty() || s.rooms[i].channel.is_empty() { continue }
+                if !q.is_empty() && !fold_name(s.rooms[i].name).contains(q) { continue }
+                if !found { label(mut v, "CONVERSATIONS", MUTED, 12.0, 3); found = true }
+                action(mut v, "dm-$i", s.rooms[i].name, if s.rooms[i].unread { 0x8a2031 } else { 0x25252e }, .Pick { id: i })
+            }
+            if !found && q.is_empty() && s.live.dm_error.is_empty() {
+                label(mut v, "No conversations yet", INK, 17.0, 3)
+                label(mut v, "Search for a name above or choose a friend.", MUTED, 14.0, 0)
+            }
+            if !s.live.friends.is_empty() { label(mut v, "FRIENDS", MUTED, 12.0, 3) }
+            for j in 0..s.live.friends.len() {
+                let person = s.live.friends[j]
+                if !q.is_empty() && !fold_name(person.name).contains(q) { continue }
+                action(mut v, "friend-$j", "Open DM · ${person.name}", 0x25252e, .Online { action: .Friend { id: person.id.clone() } })
+            }
+        }
+    }
+}
+
+fn conversation(s: Model, mut v: ui.View<Event>) {
+    if s.live.dm_home { dm_view(s, mut v); return }
+    let room = s.rooms[s.active]
+    let live = !room.channel.is_empty()
+    let title = if room.group == "Discord DMs" { "@  ${room.name}" } else { "#  ${room.name}" }
+    v.row("header", ui.Box { h: .Fixed { pt: 54.0 }, align: .Center, gap: 8.0, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+        label(mut v, title, INK, 18.0, 3)
+        v.spacer("between", .Fill, .Hug)
+        for t in 0..3 {
+            action(mut v, "tab-$t", if t == 0 { "Chat" } else if t == 1 { "Pins" } else { "Media" }, if s.tab == t { 0x7d2330 } else { 0x222228 }, .Tab { index: t })
+        }
+    }
+    let divider = v.style(fill(0x393a42))
+    v.spacer_styled("divider", .Fill, .Fixed { pt: 1.0 }, divider)
+    let hits: Vec<u64> = []
+    let term = fold_name(s.query)
+    for i in 0..room.posts.len() {
+        let p = room.posts[i]
+        if s.tab == 1 && !p.pinned || s.tab == 2 && p.media.is_empty() { continue }
+        if term.is_empty() || fold_name(p.body).contains(term) || fold_name(p.author).contains(term) || fold_name(p.media).contains(term) { hits.push(i) }
+    }
+    let end = hits.len() - std.num.min(hits.len(), s.page * 6)
+    let start = end - std.num.min(end, 6)
+    v.row("status", ui.Box { gap: 8.0, align: .Center, pad: ui.Insets.xy(20.0, 10.0) }) { mut v =>
+        label(mut v, if live { if s.live.gateway.ready { "DISCORD · LIVE" } else { "DISCORD · MANUAL REFRESH" } } else { "DISCORD" }, 0xff5463, 11.0, 3)
+        label(mut v, "·  ${hits.len()} loaded", MUTED, 12.0, 1)
+        v.spacer("pad", .Fill, .Hug)
+        if live { action(mut v, "refresh", "Refresh", 0x25252e, .Online { action: .History }) }
+        if start > 0 { action(mut v, "older", "Older", 0x25252e, .Older) }
+        if s.page > 0 { action(mut v, "newer", "Newer", 0x25252e, .Newer) }
+    }
+    v.scroll("feed-${s.active}-${s.page}-${room.posts.len()}", ui.Box { h: .Fill, gap: 21.0, pad: ui.Insets.all(20.0) }) { mut v =>
+        if end == 0 { label(mut v, if s.tab == 1 { "No pins in loaded messages" } else if s.tab == 2 { "No media in loaded messages" } else { "No messages found" }, MUTED, 15.0, 1) }
+        for j in start..end {
+            let p = room.posts[hits[j]]
+            v.row("post-$j", ui.Box { gap: 14.0 }) { mut v =>
+                let face = if hits[j] < room.faces.len() { photo_id(s.live, room.faces[hits[j]]) } else { ui.ImageId.none() }
+                if face.is_none() { avatar(mut v, p.author, 40.0) }
+                else { show_photo(mut v, "author", face, 40.0) }
+                v.col("content-$j", ui.Box { gap: 4.0 }) { mut v =>
+                    v.row("by-$j", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                        label(mut v, p.author, 0xff5362, 15.0, 3)
+                        label(mut v, short_time(p.stamp), MUTED, 12.0, 0)
+                    }
+                    let body = v.style(ink(0xdfe1e7, 15.0, 0))
+                    if !p.reply.is_empty() { label(mut v, "↳  ${p.reply}", MUTED, 12.0, 1) }
+                    if !p.body.is_empty() { v.text_box("body-$j", p.body, .Fill, .Hug, body) }
+                    if !p.media.is_empty() {
+                        action(mut v, "asset-$j", "↗   ${p.media}", 0x39212a, .Control { action: .Message { guild: room.server.clone(), channel: room.channel.clone(), id: room.ids[hits[j]].clone() } })
+                    }
+                    if !p.reactions.is_empty() { label(mut v, p.reactions, MUTED, 14.0, 2) }
+                }
+            }
+        }
+    }
+    if !s.live.write_lock.is_empty() { label(mut v, s.live.write_lock, 0xff9199, 14.0, 2) }
+    else if !s.notice.is_empty() { label(mut v, s.notice, 0xffaaa5, 13.0, 2) }
+    v.row("bottom", ui.Box { align: .Center, gap: 10.0, pad: ui.Insets.all(16.0) }) { mut v =>
+        if live {
+            label(mut v, "Read only   ·   Send messages in Discord", MUTED, 14.0, 2)
+            action(mut v, "official", "Discord ↗", 0x272730, .Control { action: .Browser { guild: room.server.clone(), channel: room.channel.clone() } })
+        }
+    }
+}
+
+fn draw(s: Model, mut v: ui.View<Event>) {
+    let bg = v.style(fill(CHAT))
+    if s.live.session.is_empty() && !s.setup { welcome(s, mut v); return }
+    v.col("shell", ui.Box { h: .Fill, style: bg }) { mut v =>
+        if !s.live.session.is_empty() { command_bar(s, mut v) }
+    v.stack("workspace", ui.Box { h: .Fill }) { mut v =>
+    v.row("root", ui.Box { h: .Fill, style: bg }) { mut v =>
+        if !s.live.session.is_empty() { navigation(s, mut v) }
+        v.col("conversation", ui.Box { h: .Fill }) { mut v => if s.show_settings || s.live.session.is_empty() { settings(s.panel, s.live, mut v) } else { conversation(s, mut v) } }
+        if !s.live.session.is_empty() && !s.show_settings && !s.live.dm_home && v.vp().w >= 1150.0 { live_column(s, mut v) }
+    }
+    if s.profile && !s.live.session.is_empty() { profile_card(s, mut v) }
+    }
+    if !s.live.session.is_empty() { footer(s, mut v) }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost, Windows, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() == 1 && args[0] == "--check-avatar" { return check_avatar() }
+        if args.len() == 1 && args[0] == "--check-media" { return Windows.media_check().to_u8() }
+        if args.len() == 1 && args[0] == "--verify-native" { return verify_native() }
+        if args.len() == 1 && args[0] == "--check-gateway" { return check_gateway() }
+        if args.len() == 1 && args[0] == "--check-reader" { return check_reader() }
+        let jobs = std.sync.Channel.new<Socket>(1)
+        let queue = std.sync.Channel.new<str>(12)
+        let ready = std.sync.Channel.new<Download>(12)
+        let events = std.sync.Channel.new<Frame>(64)
+        let current = std.sync.Atomic.new<u64>(0)
+        let result: u8 = 0
+        scope {
+            let task = fork { reader(jobs, events) }
+            let pictures = fork { picture_worker(queue, ready) }
+            result = run_desktop("BloodCord 0.6.2", 1380.0, 840.0, open_model(), queue, ready, draw) { mut s, move event, mut cmds =>
+                if !(event is .Profile) && !(event is .Online { .. }) && !(event is .Control { .. }) { s.profile = false }
+                match move event {
+                    .Command => run_command(mut s)
+                    .Online { action } => online(mut s, move action, jobs, events, mut cmds)
+                    .Control { action } => if !(action is .TestSound && s.live.voice.deaf) {
+                        if action is .Authorize && s.live.session.is_empty() { s.setup = true }
+                        handle_action(mut s.panel, move action, mut cmds)
+                    }
+                    .Settings => { refresh_audio(mut s.panel); update(mut s, .Settings) }
+                    .Pick { id } => {
+                        if id < s.rooms.len() && !s.rooms[id].channel.is_empty() { show_channel(mut s, id) }
+                    }
+                    other => update(mut s, move other)
+                }
+                current.store(s.live.ws, .SeqCst)
+            }
+            let _ = Windows.media_stop(0)
+            let ws = current.load(.SeqCst)
+            if ws != 0 { let _ = Windows.shutdown(ws, 1000, 0, 0) }
+            jobs.close()
+            events.close()
+            queue.close()
+            ready.close()
+            std.tasks.Task.join_ok(move pictures)
+            std.tasks.Task.join_ok(move task)
+        }
+        std.sync.Channel.release(move jobs)
+        std.sync.Channel.release(move events)
+        std.sync.Channel.release(move queue)
+        std.sync.Channel.release(move ready)
+        result
+    }
+}

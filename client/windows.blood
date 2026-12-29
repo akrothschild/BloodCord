@@ -1,0 +1,154 @@
+namespace client
+
+// Windows x64 only. All native buffers live through their synchronous calls.
+shareable extern service Windows {
+    fn resource(module: u64, id: u64, kind: u64) -> u64 = "FindResourceW"
+    fn resource_size(module: u64, item: u64) -> u32 = "SizeofResource"
+    fn load_resource(module: u64, item: u64) -> u64 = "LoadResource"
+    fn resource_ptr(item: u64) -> u64 = "LockResource"
+    fn copy_pixels(@ptr mut dst: [u8], src: u64, n: u64) = "RtlMoveMemory"
+    fn avatar_png(@ptr src: [u8], n: u64, @ptr mut pixels: [u8], capacity: u64) -> u32 = "bm_avatar"
+    fn media_start(slot: u32, channel: u64, server: u64, me: u64, owner: u64, @ptr endpoint: [u8], ne: u64, @ptr session: [u8], ns: u64, @ptr token: [u8], nt: u64) -> u32 = "bm_start"
+    fn media_stop(slot: u32) -> u32 = "bm_stop"
+    fn media_status(slot: u32) -> u32 = "bm_status"
+    fn media_error() -> u32 = "bm_error"
+    fn media_audio(muted: u32, deaf: u32) -> u32 = "bm_audio"
+    fn media_check() -> u32 = "bm_check"
+    fn prompt(second: u32, @ptr mut name: [u16], @ptr mut secret: [u16], capacity: u32) -> u32 = "bm_prompt"
+    fn open(owner: u64, verb: u64, @ptr url: [u8], args: u64, cwd: u64, mode: i32) -> i64 = "ShellExecuteA"
+    fn base64(@ptr data: [u8], count: u32, flags: u32, @ptr mut out: [u8], mut size: u32) -> i32 = "CryptBinaryToStringA"
+    fn now() -> u64 = "GetTickCount64"
+    fn random(provider: u64, @ptr mut out: [u8], count: u32, flags: u32) -> i32 = "BCryptGenRandom"
+    fn algorithm(mut provider: u64, @ptr name: [u16], impl_name: u64, flags: u32) -> i32 = "BCryptOpenAlgorithmProvider"
+    fn hash(provider: u64, key: u64, key_len: u32, @ptr data: [u8], count: u32, @ptr mut out: [u8], size: u32) -> i32 = "BCryptHash"
+    fn free_algorithm(provider: u64, flags: u32) -> i32 = "BCryptCloseAlgorithmProvider"
+    fn upgrade(req: u64, key: u32, ptr: u64, length: u32) -> i32 = "WinHttpSetOption"
+    fn websocket(req: u64, context: u64) -> u64 = "WinHttpWebSocketCompleteUpgrade"
+    fn ws_read(ws: u64, @ptr mut data: [u8], length: u32, mut bytes: u32, mut kind: u32) -> u32 = "WinHttpWebSocketReceive"
+    fn ws_send(ws: u64, kind: u32, @ptr data: [u8], length: u32) -> u32 = "WinHttpWebSocketSend"
+    fn shutdown(ws: u64, status: u16, reason: u64, size: u32) -> u32 = "WinHttpWebSocketShutdown"
+    fn http(@ptr agent: [u16], mode: u32, proxy: u64, bypass: u64, flags: u32) -> u64 = "WinHttpOpen"
+    fn connect(session: u64, @ptr host: [u16], port: u16, reserved: u32) -> u64 = "WinHttpConnect"
+    fn request(server: u64, @ptr verb: [u16], @ptr path: [u16], version: u64, referer: u64, types: u64, flags: u32) -> u64 = "WinHttpOpenRequest"
+    fn option(request: u64, key: u32, mut value: u32, size: u32) -> i32 = "WinHttpSetOption"
+    fn timeouts(session: u64, resolve: i32, connect_ms: i32, send_ms: i32, receive_ms: i32) -> i32 = "WinHttpSetTimeouts"
+    fn post(request: u64, @ptr headers: [u16], size: u32, @ptr data: [u8], length: u32, total: u32, context: u64) -> i32 = "WinHttpSendRequest"
+    fn receive(request: u64, reserved: u64) -> i32 = "WinHttpReceiveResponse"
+    fn status(request: u64, flags: u32, name: u64, mut code: u32, mut size: u32, index: u64) -> i32 = "WinHttpQueryHeaders"
+    fn read(request: u64, @ptr mut data: [u8], size: u32, mut count: u32) -> i32 = "WinHttpReadData"
+    fn close(handle: u64) -> i32 = "WinHttpCloseHandle"
+
+    fn startup(version: u16, @ptr mut data: [u64]) -> i32 = "WSAStartup"
+    fn cleanup() -> i32 = "WSACleanup"
+    fn socket(family: i32, kind: i32, protocol: i32) -> u64 = "socket"
+    fn socket_option(fd: u64, level: i32, key: i32, mut value: u32, length: i32) -> i32 = "setsockopt"
+    fn dial(fd: u64, @ptr addr: [u8], size: i32) -> i32 = "connect"
+    fn bind_local(fd: u64, @ptr addr: [u8], size: i32) -> i32 = "bind"
+    fn nonblock(fd: u64, command: u32, mut value: u32) -> i32 = "ioctlsocket"
+    fn listen(fd: u64, backlog: i32) -> i32 = "listen"
+    fn accept(fd: u64, addr: u64, size: u64) -> u64 = "accept"
+    fn recv(fd: u64, @ptr mut data: [u8], size: i32, flags: i32) -> i32 = "recv"
+    fn send(fd: u64, @ptr data: [u8], size: i32, flags: i32) -> i32 = "send"
+    fn release(fd: u64) -> i32 = "closesocket"
+    fn inputs() -> u32 = "waveInGetNumDevs"
+    fn outputs() -> u32 = "waveOutGetNumDevs"
+    fn input_caps(id: u64, @ptr mut caps: [u16], size: u32) -> u32 = "waveInGetDevCapsW"
+    fn output_caps(id: u64, @ptr mut caps: [u16], size: u32) -> u32 = "waveOutGetDevCapsW"
+    fn utf8(page: u32, flags: u32, @ptr src: [u16], words: i32, @ptr mut out: [u8], size: i32, replacement: u64, fallback: u64) -> i32 = "WideCharToMultiByte"
+    fn utf16(page: u32, flags: u32, @ptr src: [u8], bytes: i32, @ptr mut out: [u16], size: i32) -> i32 = "MultiByteToWideChar"
+    fn find_window(class_name: u64, @ptr title: [u16]) -> u64 = "FindWindowW"
+    fn is_window(hwnd: u64) -> i32 = "IsWindow"
+    fn beep(kind: u32) -> i32 = "MessageBeep"
+
+    fn pipe(@ptr path: [u8], access: u32, share: u32, security: u64, disposition: u32, flags: u32, template: u64) -> u64 = "CreateFileA"
+    fn pid() -> u32 = "GetCurrentProcessId"
+    fn close_pipe(fd: u64) -> i32 = "CloseHandle"
+    fn peek(fd: u64, buf: u64, size: u32, read: u64, mut available: u32, left: u64) -> i32 = "PeekNamedPipe"
+    fn write_pipe(fd: u64, @ptr data: [u8], count: u32, mut written: u32, overlapped: u64) -> i32 = "WriteFile"
+    fn read_pipe(fd: u64, @ptr mut data: [u8], count: u32, mut received: u32, overlapped: u64) -> i32 = "ReadFile"
+}
+
+fn terminated(s: str) -> Vec<u8> {
+    let v = std.bytes.of_str(s)
+    v.push(0)
+    move v
+}
+
+fn wide_ascii(s: str) -> Vec<u16> {
+    let v: Vec<u16> = []
+    for i in 0..s.len() { v.push(s.byte(i).to_u16()) }
+    v.push(0)
+    move v
+}
+
+fn open_link(url: str) -> bool needs { Windows } {
+    Windows.open(0, 0, terminated(url), 0, 0, 1) > 32
+}
+
+// Both WAVEINCAPSW and WAVEOUTCAPSW start with eight bytes of metadata
+// followed by a fixed 32-WCHAR product name. Neither call opens a device.
+fn device_names(input: bool) -> Vec<str> needs { Windows } {
+    let count = if input { Windows.inputs() } else { Windows.outputs() }
+    let names: Vec<str> = []
+    for i in 0..count.to_u64() {
+        let caps: Vec<u16> = Vec.filled(42, 0)
+        let rc = if input { Windows.input_caps(i, mut caps.items.slice_mut(0, 40), 80) }
+                 else { Windows.output_caps(i, mut caps.items.slice_mut(0, 42), 84) }
+        if rc != 0 { continue }
+        let out: Vec<u8> = Vec.filled(128, 0)
+        let n = Windows.utf8(65001, 0, caps.view_of()[4..36], 32, mut out.items.slice_mut(0, 128), 128, 0, 0)
+        if n <= 0 { continue }
+        let end: u64 = 0
+        while end < n.to_u64() && out[end] != 0 { end += 1 }
+        names.push(std.text.from_utf8_slice(out.view_of()[0..end]) ?? "Unknown")
+    }
+    move names
+}
+
+fn game_window(title: str) -> u64 needs { Windows } {
+    if title.is_empty() || title.len() > 128 { return 0 }
+    let wide: Vec<u16> = Vec.filled(129, 0)
+    if Windows.utf16(65001, 0, std.bytes.of_str(title), title.len().to_i32(), mut wide.items.slice_mut(0, 128), 128) <= 0 { return 0 }
+    Windows.find_window(0, wide)
+}
+
+// Each request has a fixed TLS origin. Redirects are disabled to protect authorization.
+pub struct Response { status: u32 = 0, body: str = "" }
+
+fn request(path: str, bearer: str, form: str) -> Response needs { Windows } {
+    let header = if bearer.is_empty() { "Content-Type: application/x-www-form-urlencoded\r\n" } else { "Authorization: Bearer $bearer\r\n" }
+    transport(path, header, form)
+}
+
+fn transport(path: str, headers: str, form: str) -> Response needs { Windows } {
+    let session = Windows.http(wide_ascii("BloodCord/0.6"), 4, 0, 0, 0)
+    if session == 0 { return Response {} }
+    defer { let _ = Windows.close(session) }
+    if Windows.timeouts(session, 4000, 4000, 5000, 6000) == 0 { return Response {} }
+    let host = Windows.connect(session, wide_ascii("discord.com"), 443, 0)
+    if host == 0 { return Response {} }
+    defer { let _ = Windows.close(host) }
+    let verb = if form.is_empty() { "GET" } else { "POST" }
+    let req = Windows.request(host, wide_ascii(verb), wide_ascii(if path == "/oauth2/token" { "/api/oauth2/token" } else { "/api/v10$path" }), 0, 0, 0, 0x00800000)
+    if req == 0 { return Response {} }
+    defer { let _ = Windows.close(req) }
+    let never: u32 = 0
+    if Windows.option(req, 88, mut never, 4) == 0 { return Response {} }
+
+    let size = form.len().to_u32()
+    if Windows.post(req, wide_ascii(headers), headers.len().to_u32(), terminated(form), size, size, 0) == 0 || Windows.receive(req, 0) == 0 { return Response {} }
+    let status: u32 = 0
+    let width: u32 = 4
+    if Windows.status(req, 0x20000013, 0, mut status, mut width, 0) == 0 { return Response {} }
+    if status == 204 { return Response { status } }
+    let buffer: Vec<u8> = Vec.filled(8192, 0)
+    let bytes = std.bytes.Bytes.new()
+    loop {
+        let n: u32 = 0
+        if Windows.read(req, mut buffer.items.slice_mut(0, 8192), 8192, mut n) == 0 { return Response {} }
+        if n == 0 { break }
+        bytes.push_bytes(buffer.view_of()[0..n.to_u64()])
+        if bytes.len() > 4194304 { return Response {} }
+    }
+    Response { status, body: bytes.to_str() ?? "" }
+}

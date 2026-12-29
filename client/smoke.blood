@@ -1,0 +1,285 @@
+namespace client.smoke
+
+fn verify_signin() {
+    let line = "GET /callback?code=sample_123&state=nonce HTTP/1.1\r\nHost: 127.0.0.1:53134\r\n\r\n"
+    assert client.callback(line, "nonce") == "sample_123"
+    assert client.callback(line, "other").is_empty()
+    assert client.callback(line.replace("nonce", "nonce&state=again"), "nonce").is_empty()
+    assert client.callback(line.replace("127.0.0.1", "localhost"), "nonce").is_empty()
+    assert client.callback(line.replace("code=sample_123", "error=access_denied"), "nonce") == "!"
+    assert !client.decimal_id("123&scope=bad")
+    assert !client.decimal_id("18446744073709551616")
+    assert client.decimal_id("123456789012345678")
+    let servers = client.parse_servers(r#"[{"id":"123","name":"Rain"},{"id":"abc","name":"wrong"}]"#) ?? []
+    assert servers.len() == 1 && servers[0].name == "Rain"
+}
+
+fn verify_gateway() {
+    let g = client.Gateway {}
+    assert (client.dispatch(mut g, r#"{"op":10,"d":{"heartbeat_interval":41250}}"#) ?? client.Dispatch.Other) == .Hello
+    assert g.interval_ms == 41250
+    assert client.beat(mut g).contains("null")
+    assert !g.acknowledged
+    assert (client.dispatch(mut g, r#"{"op":11}"#) ?? client.Dispatch.Other) == .Ack
+    assert g.acknowledged
+    assert (client.dispatch(mut g, r#"{"op":0,"s":1,"t":"READY"}"#) ?? client.Dispatch.Other) == .Ready
+    let msg = r#"{"op":0,"s":2,"t":"MESSAGE_CREATE"}"#
+    assert (client.dispatch(mut g, msg) ?? client.Dispatch.Other) == .MessageCreate
+    assert (client.dispatch(mut g, msg) ?? client.Dispatch.Other) == .Other
+    assert (client.dispatch(mut g, r#"{"op":7}"#) ?? client.Dispatch.Other) == .Reconnect
+    assert g.resume
+    assert (client.dispatch(mut g, r#"{"op":9,"d":false}"#) ?? client.Dispatch.Other) == .Reset
+    assert !g.resume && g.seq == 0
+}
+
+fn verify_presence() {
+    let body = client.activity_payload("An \"indie\" game", 42)
+    assert client.string_field(body, "cmd") == "SET_ACTIVITY"
+    assert client.string_field(body, "nonce") == "playing"
+    let bytes = client.packet(1, body)
+    assert client.le32(bytes, 0) == 1
+    assert client.le32(bytes, 4) == body.len()
+}
+
+fn verify_panel() {
+    let shell = ui.FakeShell {}
+    let scene = ui.Scene.open<client.Event>(512, 1240.0, 800.0)
+    defer scene.close()
+    let s = client.initial()
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, client.draw)
+    let welcome = ui.key("welcome").child("card")
+    assert scene.rect_of(welcome.child("web")).is_some()
+    s.panel.account.app_id = "123456789012345678"
+    scene.invalidate()
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, client.draw)
+    assert scene.rect_of(welcome.child("oauth")).is_some()
+    assert scene.rect_of(welcome.child("personal").child("direct")).is_some()
+    scene.invalidate()
+    s.setup = true
+    s.show_settings = true
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, client.draw)
+    let area = ui.key("shell").child("workspace").child("root").child("conversation").child("settings-scroll")
+    assert scene.rect_of(area.child("authorize-row").child("oauth")).is_some()
+    assert scene.rect_of(area.child("personal-login")).is_some()
+    assert scene.rect_of(area.child("presence-row").child("publish")).is_some()
+    assert scene.rect_of(area.child("sound-row").child("test")).is_some()
+}
+
+fn verify_dm_home() {
+    assert client.fold_name("AlIce") == "alice"
+    let l = client.Live { waiting: true, nonce: 5, search_server: "123", me: "7" }
+    client.member_results(mut l, r#"{"d":{"guild_id":"123","nonce":"find-4","members":[]}}"#)
+    assert l.waiting
+    client.member_results(mut l, r#"{"d":{"guild_id":"123","nonce":"find-5","members":[{"user":{"id":"7","username":"self"}},{"nick":"Star","user":{"id":"55","username":"alice"}}]}}"#)
+    assert !l.waiting && l.results.len() == 1 && l.results[0].name == "Star · @alice"
+    assert client.picture_path("avatars", "11", "../bad").is_empty()
+    assert client.picture_path("icons", "22", "a_abcd") == "/icons/22/a_abcd.png?size=64"
+    let s = client.initial()
+    s.live.base = s.rooms.len()
+    s.live.session = "fixture"
+    s.live.me = "7"
+    s.rooms.push(client.Room { group: "Example", server: "123", channel: "456", name: "general", draft: "keep me" })
+    s.active = s.live.base
+    client.dm_landing(mut s, client.Response { status: 200, body: "[]" })
+    assert s.live.dm_home && !s.show_settings && s.live.dm_error.is_empty()
+    let shell = ui.FakeShell {}
+    let scene = ui.Scene.open<client.Event>(512, 1240.0, 800.0)
+    defer scene.close()
+    let chat = ui.key("shell").child("workspace").child("root").child("conversation")
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, client.draw)
+    assert scene.rect_of(chat.child("inbox").child("new-dm").child("open")).is_some()
+    assert !scene.rect_of(chat.child("bottom").child("send-discord")).is_some()
+    let _ = client.ready_inbox(mut s, r#"{"d":{"users":[{"id":"11","username":"Alice"}],"relationships":[{"id":"11","type":1},{"id":"77","type":2}],"private_channels":[{"id":"666","type":1,"recipient_ids":["11"]}]}}"#)
+    assert s.live.friends.len() == 1 && s.live.friends[0].name == "Alice"
+    client.dm_landing(mut s, client.Response { status: 403 })
+    assert !s.live.dm_error.is_empty() && s.rooms[s.active].draft == "keep me"
+    assert s.rooms[s.live.base + 1].name == "Alice"
+    assert s.rooms[s.live.base + 1].icon == "/embed/avatars/0.png"
+    let rows = r#"[{"id":"990","channel_id":"456","content":"ok","author":{"id":"11","username":"Alice","avatar":"a_ab12"}}]"#
+    let .Ok(_) = try client.load_posts(mut s.rooms[s.active], rows) else { assert false; return }
+    assert s.rooms[s.active].faces[0] == "/avatars/11/a_ab12.png?size=64"
+    scene.invalidate()
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, client.draw)
+    assert scene.rect_of(chat.child("inbox").child("dm-list").child("friend-0")).is_some()
+}
+fn verify_live() {
+    let s = client.initial()
+    s.live.base = s.rooms.len()
+    s.live.session = "fixture"
+    s.live.username = "test"
+    let channels = r#"[{"type":1,"id":"111","name":null,"recipients":[{"username":"Jules"}]},{"type":3,"id":"222","name":"Group"},{"type":2,"id":"999"}]"#
+    let first = client.read_channels(mut s, channels, "", "Discord DMs") ?? 0
+    assert first == 1 && s.rooms.len() == 3
+    assert s.rooms[first].name == "Jules"
+    assert (client.read_channels(mut s, channels, "", "Discord DMs") ?? 0) == 1
+    assert s.rooms.len() == 3
+    let history = r#"[{"channel_id":"111","id":"62","content":"new"},{"channel_id":"111","id":"61","content":"old","author":{"username":"Jules"}}]"#
+    let .Ok(_) = try client.load_posts(mut s.rooms[first], history) else { assert false; return }
+    assert s.rooms[first].posts[0].body == "old"
+    assert s.rooms[first].posts[1].body == "new"
+    s.active = first
+    provide { std.sys.MemFs } {
+        client.update(mut s, .LiveEdit { channel: "111", value: "only in RAM" })
+        client.update(mut s, .LiveEdit { channel: "222", value: "stale" })
+        assert s.rooms[first].draft == "only in RAM"
+    }
+    let create = r#"{"op":0,"s":1,"t":"MESSAGE_CREATE","d":{"channel_id":"111","id":"63","content":"hello","author":{"username":"Jules"}}}"#
+    client.receive_post(mut s, create, .MessageCreate)
+    client.receive_post(mut s, create, .MessageCreate)
+    assert s.rooms[first].posts.len() == 3
+    assert s.rooms[first].posts[2].author == "Jules"
+    client.receive_post(mut s, r#"{"d":{"channel_id":"111","id":"63","content":"edited"}}"#, .MessageUpdate)
+    assert s.rooms[first].posts[2].body == "edited"
+    client.receive_post(mut s, r#"{"d":{"channel_id":"111","id":"63"}}"#, .MessageDelete)
+    assert s.rooms[first].posts[2].body == "[Deleted]"
+    client.receive_post(mut s, r#"{"d":{"channel_id":"222","id":"64","content":"other"}}"#, .MessageCreate)
+    assert s.rooms[2].unread && s.rooms[2].posts.len() == 1
+    assert s.rooms[first].posts.len() == 3
+    assert client.string_field(client.message_json("Hello \"Jules\" 🌙", "fixture"), "content") == "Hello \"Jules\" 🌙"
+    provide { std.sys.MemFs } {
+        assert !((std.sys.Fs.exists("history.json")) ?? true)
+    }
+    assert s.rooms[first].draft == "only in RAM"
+    let shell = ui.FakeShell {}
+    let scene = ui.Scene.open<client.Event>(512, 1240.0, 800.0)
+    defer scene.close()
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, client.draw)
+    let bottom = ui.key("shell").child("workspace").child("root").child("conversation").child("bottom")
+    assert scene.rect_of(bottom.child("enable")).is_none()
+    assert scene.rect_of(bottom.child("send-discord")).is_none()
+    assert scene.rect_of(bottom.child("official")).is_some()
+    assert scene.rect_of(ui.key("shell").child("footer")).is_some()
+    assert scene.rect_of(ui.key("shell").child("commands").child("command")).is_some()
+    assert scene.rect_of(ui.key("shell").child("workspace").child("root").child("live-column")).is_some()
+    let demo = r#"[{"id":"987","channel_id":"111","pinned":true,"attachments":[{"filename":"image.png"}],"referenced_message":{"content":"earlier"},"reactions":[{"emoji":{"name":"star"},"count":3}]}]"#
+    let r = client.Room { name: "test", group: "test", channel: "111" }
+    let .Ok(_) = try client.load_posts(mut r, demo) else { assert false; return }
+    assert r.posts[0].pinned && r.posts[0].media == "image.png"
+    assert r.posts[0].reply == "earlier" && r.posts[0].reactions.contains("star")
+    assert scene.rect_of(bottom.child("send")).is_none()
+    let ready = r#"{"d":{"users":[{"id":"1234","username":"River"}],"private_channels":[{"id":"333","type":1,"recipient_ids":["1234"]}]}}"#
+    assert client.ready_inbox(mut s, ready) == 3
+    assert s.rooms[3].name == "River" && s.rooms[3].recipient == "1234"
+    s.profile = true
+    scene.invalidate()
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, client.draw)
+    assert scene.rect_of(ui.key("shell").child("workspace").child("pop").child("card")).is_some()
+    s.live.writes_enabled = true
+    client.accept_send(mut s, first, client.Response { status: 400, body: r#"{"captcha_key":["required"]}"# })
+    assert s.notice.contains("CAPTCHA") && !s.live.writes_enabled && s.rooms[first].draft == "only in RAM"
+    s.live.write_lock = ""
+    s.live.writes_enabled = true
+    client.accept_send(mut s, first, client.Response { status: 200, body: "{}" })
+    assert s.notice.contains("uncertain") && !s.live.writes_enabled && s.rooms[first].draft == "only in RAM"
+    s.live.write_lock = ""
+    client.accept_send(mut s, first, client.Response { status: 200, body: r#"{"id":"65","channel_id":"111","content":"only in RAM","author":{"username":"Test"}}"# })
+    assert s.rooms[first].draft.is_empty() && s.rooms[first].posts.len() == 4
+    client.clear_live(mut s)
+    assert s.live.session.is_empty() && s.rooms.len() == 1 && s.active == 0
+}
+
+fn verify_challenges() {
+    let l = client.Live { writes_enabled: true }
+    assert !client.check_write(mut l, client.Response { status: 400, body: r#"{"captcha_key":["required"]}"# })
+    assert !l.writes_enabled && l.write_lock.contains("CAPTCHA")
+    assert !client.lock_reason(client.Response { status: 429 }).is_empty()
+    assert !client.lock_reason(client.Response { status: 0 }).is_empty()
+    assert client.flag(client.message_json("hello", "unique"), "enforce_nonce")
+    let payload = client.authenticator_body("fixture", "example", "001234")
+    assert client.string_field(payload, "code") == "001234"
+    assert client.string_field(payload, "ticket") == "fixture"
+    assert client.string_field(payload, "login_instance_id") == "example"
+    assert client.authenticator_body("fixture", "", "1234ab").is_empty()
+    assert client.authenticator_body("fixture", "", "12345").is_empty()
+    assert client.mfa_problem(r#"{"ticket":"fixture","totp":true,"webauthn":"{}"}"#).is_empty()
+    assert client.mfa_problem(r#"{"ticket":"fixture","totp":false,"webauthn":"{}"}"#).contains("passkey")
+    assert client.mfa_problem(r#"{"totp":true}"#).contains("incomplete")
+    let problem = client.Response { status: 400, body: r#"{"code":12345,"message":"private"}"# }
+    assert client.auth_stage_problem(problem, true).contains("Authenticator")
+    assert client.auth_problem(problem).contains("Password")
+    assert client.auth_problem(problem).contains("12345")
+    assert !client.auth_problem(problem).contains("private")
+    let r = client.Response { status: 400, body: r#"{"captcha_key":["required"]}"# }
+    assert client.auth_problem(r).contains("CAPTCHA")
+    assert client.flag(r#"{"mfa":true}"#, "mfa")
+    assert !client.flag("{}", "mfa")
+    assert client.auth_problem(client.Response { status: 429 }).contains("rate limit")
+}
+fn verify_voice() needs { client.Windows } {
+        let prefs = client.Live {}
+        client.media_command(mut prefs, .Mute)
+        assert !prefs.voice.muted
+        client.media_command(mut prefs, .Deafen)
+        assert prefs.voice.muted && prefs.voice.deaf
+        client.media_command(mut prefs, .Deafen)
+        assert prefs.voice.muted && !prefs.voice.deaf
+        assert client.personal_request("/channels/1/messages", "fixture", "{}").status == 403
+        assert client.personal_request("/users/@me/channels", "fixture", "{}").status == 403
+        let probe = client.join_state("123", client.Server { id: "456", name: "test" }, "7", 0)
+        probe.session = "test-session"
+        probe.links.push(client.LinkState { owner: "7", server: "123", endpoint: "c-ams01-12345678.discord.media:443", token: "test-token" })
+        assert client.start_rtc(probe, "7", 3) == 1
+        let gw = client.Gateway { seq: 100 }
+        assert (client.dispatch(mut gw, r#"{"op":0,"t":"VOICE_SERVER_UPDATE","s":null,"d":{}}"#) ?? client.Dispatch.Other) == .VoiceServer
+        let pending = client.join_state("123", client.Server { id: "456", name: "test" }, "7", 0)
+        pending.session = "fixture"
+        assert client.join_failure(pending, 0) == "No voice server received"
+        pending.attempted = true
+        assert client.join_failure(pending, 0) == "Media setup failed"
+        let s = client.initial()
+        let rows = r#"[{"type":2,"id":"456","name":"Lounge"},{"type":0,"id":"999","name":"general"}]"#
+        let first = client.read_channels(mut s, rows, "123", "Test") ?? 0
+        assert s.live.calls.len() == 1 && s.rooms[first].channel == "999"
+        s.live.session = "fixture"
+        s.live.me = "7"
+        s.live.gateway.ready = true
+        let up = r#"{"d":{"guild_id":"123","endpoint":"fixture.invalid","token":"fake"}}"#
+        let self_state = r#"{"d":{"user_id":"7","channel_id":"456","session_id":"fixture"}}"#
+        for j in 0..2 {
+            s.live.voice = client.join_state("123", s.live.calls[0], "7", 100)
+            assert client.voice_packet(s.live.voice, false).contains(r#""self_mute":true"#)
+            assert client.voice_packet(s.live.voice, true).contains(r#""channel_id":null"#)
+            if j == 0 { client.voice_event(mut s.live, .VoiceServer, up) }
+            client.voice_event(mut s.live, .VoiceState, self_state)
+            if j == 1 { client.voice_event(mut s.live, .VoiceServer, up) }
+            assert s.live.voice.links[0].token == "fake" && s.live.voice.session == "fixture"
+            assert client.start_rtc(s.live.voice, "7", 0) == 0
+        }
+        client.voice_event(mut s.live, .VoiceState, r#"{"d":{"user_id":"8","channel_id":"456","self_stream":true}}"#)
+        assert s.live.speakers.len() == 1
+        let key = client.stream_key(s.live.voice, "8")
+        assert key == "guild:123:456:8"
+        s.live.voice.links[2] = client.LinkState { key: move key, owner: "8" }
+        client.voice_event(mut s.live, .StreamServer, r#"{"d":{"stream_key":"guild:123:456:9","token":"wrong","endpoint":"fixture.invalid"}}"#)
+        assert s.live.voice.links[2].token.is_empty()
+        client.voice_event(mut s.live, .StreamServer, r#"{"d":{"stream_key":"guild:123:456:8","token":"ok","endpoint":"fixture.invalid"}}"#)
+        client.voice_event(mut s.live, .StreamCreate, r#"{"d":{"stream_key":"guild:123:456:8","rtc_server_id":"555"}}"#)
+        assert s.live.voice.links[2].token == "ok" && s.live.voice.links[2].server == "555"
+        assert s.live.voice.links[1].key.is_empty()
+        s.live.voice.links[0].phase = 4
+        assert client.join_failure(s.live.voice, 4014).contains("4014")
+        assert client.join_failure(s.live.voice, 1).contains("WebSocket")
+        s.live.voice.confirm = true
+        let shell = ui.FakeShell {}
+        let scene = ui.Scene.open<client.Event>(512, 1240.0, 800.0)
+        defer scene.close()
+        let _ = scene.step_with(s, mut shell, ui.OutlineText {}, client.draw)
+        let panel = ui.key("shell").child("workspace").child("root").child("side").child("call-panel")
+        assert scene.rect_of(panel.child("confirm-share").child("start-share")).is_some()
+        assert scene.rect_of(panel.child("call-actions").child("leave")).is_some()
+        client.voice_event(mut s.live, .VoiceState, r#"{"d":{"user_id":"7","channel_id":null}}"#)
+        assert s.live.voice.links.is_empty() && !s.live.voice.confirm
+}
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    provide { client.Windows } { verify_voice() }
+    verify_dm_home()
+    verify_live()
+    verify_challenges()
+    std.sys.Stdio.write_out("passed live inbox and challenge checks\n")?
+    verify_signin()
+    verify_gateway()
+    verify_presence()
+    verify_panel()
+    std.sys.Stdio.write_out("passed OAuth, Gateway, IPC and panel checks\n")?
+
+}

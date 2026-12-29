@@ -1,0 +1,109 @@
+namespace client
+
+// Interactive only. BloodCord opens its own masked native prompt for this
+// unofficial app. No credential lookup, command-line input or session import.
+fn utf16_input(v: Vec<u16>) -> str needs { Windows } {
+    let n: u64 = 0
+    while n < v.len() && v[n] != 0 { n += 1 }
+    if n == 0 || n >= v.len() { return "" }
+    let bytes: Vec<u8> = Vec.filled(2048, 0)
+    let size = Windows.utf8(65001, 128, v, n.to_i32(), mut bytes.items.slice_mut(0, 2048), 2048, 0, 0)
+    if size <= 0 { return "" }
+    let text = std.text.from_utf8_slice(bytes.view_of()[0..size.to_u64()]) ?? ""
+    for i in 0..bytes.len() { bytes[i] = 0 }
+    move text
+}
+
+fn personal_request(path: str, session: str, payload: str) -> Response needs { Windows } {
+    if !payload.is_empty() && path.contains("/channels") { return Response { status: 403 } }
+    let headers = "Content-Type: application/json\r\n"
+    if !session.is_empty() {
+        if !url_safe(session) { return Response {} }
+        headers.push("Authorization: $session\r\n")
+    }
+    transport(path, headers, payload)
+}
+
+fn flag(raw: str, field: str) -> bool {
+    let bytes = std.bytes.of_str(raw)
+    std.json.Cursor.new(bytes).bool_or(field, false) ?? false
+}
+
+fn authenticator_body(ticket: str, instance: str, value: str) -> str {
+    if ticket.is_empty() || value.len() != 6 { return "" }
+    for i in 0..6 { if value.byte(i) < 48 || value.byte(i) > 57 { return "" } }
+    let id = if instance.is_empty() { "null" } else { std.json.encode(instance) }
+    let proof = std.json.encode(ticket)
+    "{\"ticket\":$proof,\"code\":\"$value\",\"login_instance_id\":$id,\"login_source\":null,\"gift_code_sku_id\":null}"
+}
+
+fn auth_prompt(ticket: str, instance: str) -> Response needs { Windows } {
+    let totp = !ticket.is_empty()
+    let login: Vec<u16> = Vec.filled(257, 0)
+    let secret: Vec<u16> = Vec.filled(257, 0)
+    defer { for i in 0..257 { login[i] = 0; secret[i] = 0 } }
+    let result = Windows.prompt(if totp { 1 } else { 0 }, mut login.items.slice_mut(0, 257), mut secret.items.slice_mut(0, 257), 257)
+    if result != 0 { return Response { status: if result == 1223 { 1 } else { 2 } } }
+    let value = utf16_input(secret)
+    if value.is_empty() { return Response { status: 3 } }
+    if totp {
+        let body = authenticator_body(ticket, instance, value.trim())
+        if body.is_empty() { return Response { status: 3 } }
+        return personal_request("/auth/mfa/totp", "", body)
+    }
+    let email = utf16_input(login).trim()
+    if !email.contains("@") || email.contains("\\") { return Response { status: 3 } }
+    let user = std.json.encode(email)
+    let password = std.json.encode(value)
+    personal_request("/auth/login", "", "{\"login\":$user,\"password\":$password,\"undelete\":false,\"login_source\":null,\"gift_code_sku_id\":null}")
+}
+
+fn auth_problem(r: Response) -> str {
+    auth_stage_problem(r, false)
+}
+
+// Display only the stage and numeric status, never server text or ticket data.
+fn auth_stage_problem(r: Response, second: bool) -> str {
+    let stage = if second { "Authenticator" } else { "Password" }
+    let data = std.bytes.of_str(r.body)
+    let code = std.json.Cursor.new(data).u64_or("code", 0) ?? 0
+    let detail = if code == 0 { "HTTP ${r.status}" } else { "HTTP ${r.status} · Discord $code" }
+    if r.body.contains("\"captcha_key\"") { return "Discord requires a CAPTCHA. Sign-in stopped." }
+    match r.status {
+        0 => "Network error. No login retry was made."
+        1 => "Sign-in cancelled."
+        2 => "Windows could not open the sign-in prompt."
+        3 => if second { "Enter six digits from the authenticator app." } else { "Enter your Discord email and password." }
+        429 => "Discord rate limit. Wait before trying again."
+        200 => "$stage step · no usable session returned."
+        400 => "$stage step declined ($detail)."
+        403 => "$stage step denied ($detail)."
+        _ => "$stage step incomplete ($detail)."
+    }
+}
+
+fn mfa_problem(raw: str) -> str {
+    if string_field(raw, "ticket").is_empty() { return "Discord returned an incomplete MFA challenge." }
+    if flag(raw, "totp") { return "" }
+    if !string_field(raw, "webauthn").is_empty() { return "Discord offered a passkey but no authenticator option. Passkeys are unsupported." }
+    "Discord did not offer an authenticator code for this sign-in."
+}
+
+fn sign_in(mut live: Live) needs { Windows } {
+    let response = auth_prompt("", "")
+    let second = response.status == 200 && flag(response.body, "mfa")
+    if second {
+        let problem = mfa_problem(response.body)
+        if !problem.is_empty() { live.status = move problem; return }
+        let ticket = string_field(response.body, "ticket")
+        let instance = string_field(response.body, "login_instance_id")
+        response = auth_prompt(ticket, instance)
+    }
+    let session = string_field(response.body, "token")
+    if response.status != 200 || !url_safe(session) {
+        live.status = auth_stage_problem(response, second)
+        return
+    }
+    live.session = move session
+    live.status = "Signed in. Connecting to Discord…"
+}

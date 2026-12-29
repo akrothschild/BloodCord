@@ -1,0 +1,24 @@
+[package]
+name = "bloody_media"
+version = "0.5.0"
+edition = "2024"
+[lib]
+name = "bloodcord_native_062"
+crate-type = ["cdylib"]
+
+[dependencies]
+windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging","Win32_System_LibraryLoader","Win32_Graphics_Gdi","Win32_UI_Controls"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
+phoenix-voice = { path = "../.tools/phoenix/crates/phoenix-voice", features = ["audio"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "net", "macros"] }
+serde_json = "1"
+minifb = { version = "0.28", default-features = false }
+
+[dev-dependencies]
+tokio-tungstenite = { version = "0.28", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
+
+[profile.release]
+opt-level = 2
+strip = "symbols"
+debug = 0

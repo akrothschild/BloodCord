@@ -1,0 +1,178 @@
+namespace client
+
+pub enum Action {
+    Official
+    Message { guild: str, channel: str, id: str }
+    Browser { guild: str, channel: str }
+    AppId { value: str }
+    Game { value: str }
+    Authorize
+    DeveloperPortal
+    Disconnect
+    Share
+    Watch
+    Stop
+    Devices
+    TestSound
+    Audio
+    Tick
+}
+
+pub struct Panel {
+    account: Account = Account {}
+    activity: Activity = Activity {}
+    inputs: Vec<str> = []
+    outputs: Vec<str> = []
+    scheduled: bool = false
+}
+
+fn refresh_audio(mut panel: Panel) needs { Windows } {
+    panel.inputs = device_names(true)
+    panel.outputs = device_names(false)
+}
+
+fn handle_action(mut p: Panel, move action: Action, mut cmds: ui.Cmds<Event>) needs { Windows, std.sys.Fs } {
+    match move action {
+        .AppId { value } => {
+            if p.account.listener == INVALID && p.activity.pipe == 0 { p.account.app_id = value.trim() }
+        }
+        .Game { value } => if p.activity.pipe == 0 { p.activity.game = move value }
+        .Message { guild, channel, id } => {
+            if decimal_id(id) && decimal_id(channel) && (decimal_id(guild) || guild.is_empty()) {
+                let group = if guild.is_empty() { "@me" } else { guild.clone() }
+                let _ = open_link("https://discord.com/channels/$group/$channel/$id")
+            }
+        }
+        .Official => { let _ = open_link("https://discord.com/login") }
+        .Browser { guild, channel } => {
+            if decimal_id(channel) && (decimal_id(guild) || guild.is_empty()) {
+                let group = if guild.is_empty() { "@me" } else { guild.clone() }
+                let _ = open_link("https://discord.com/channels/$group/$channel")
+            }
+        }
+        .DeveloperPortal => { let _ = open_link("https://discord.com/developers/applications") }
+        .Authorize => {
+            if decimal_id(p.account.app_id) {
+                if (try std.sys.Fs.write_atomic("application-id.txt", std.bytes.of_str(p.account.app_id))) is .Err(_) {
+                    p.account.message = "Cannot save application-id.txt."
+                    return
+                }
+            }
+            begin(mut p.account)
+        }
+        .Disconnect => {
+            cancel(mut p.account)
+            p.account.username = ""
+            p.account.servers.clear()
+        }
+        .Share => publish(mut p.activity, p.account.app_id, false)
+        .Watch => publish(mut p.activity, p.account.app_id, true)
+        .Stop => stop_activity(mut p.activity, "Activity stopped.")
+        .Devices => refresh_audio(mut p)
+        .TestSound => { let _ = Windows.beep(0x40) }
+        .Audio => { let _ = open_link("ms-settings:sound") }
+        .Tick => {
+            p.scheduled = false
+            poll_login(mut p.account)
+            poll_activity(mut p.activity)
+        }
+    }
+    if !p.scheduled && (p.account.listener != INVALID || p.activity.pipe != 0) {
+        p.scheduled = true
+        let ns: i64 = if p.account.listener == INVALID && p.activity.phase == 3 { 2000000000 } else { 200000000 }
+        cmds.after(std.time.Duration { ns }, .Control { action: .Tick })
+    }
+}
+
+fn settings(p: Panel, live: Live, mut v: ui.View<Event>) {
+    let a = p.account
+    let field = v.style(ui.Style { bg: .Some(rgb(0x191a1e)), radius: 7.0, pad: ui.Insets.xy(10.0, 5.0), ..ink(INK, 14.0, 0) })
+    v.row("settings-bar", ui.Box { align: .Center, pad: ui.Insets.xy(24.0, 16.0) }) { mut v =>
+        label(mut v, "Account & audio", INK, 20.0, 3)
+        v.spacer("gap", .Fill, .Hug)
+        action(mut v, "back", "Back", 0x292831, .Settings)
+    }
+    v.scroll("settings-scroll", ui.Box { h: .Fill, gap: 13.0, pad: ui.Insets.xy(24.0, 15.0) }) { mut v =>
+        account_section(live, mut v, field)
+        label(mut v, "OPTIONAL OAUTH PROFILE", 0xff6672, 12.0, 3)
+        label(mut v, "Register this OAuth2 redirect in your Discord application", MUTED, 14.0, 1)
+        v.row("setup", ui.Box { align: .Center, gap: 16.0 }) { mut v =>
+            label(mut v, "http://127.0.0.1:53134/callback", INK, 15.0, 2)
+            action(mut v, "portal", "Developer Portal", 0x393b43, .Control { action: .DeveloperPortal })
+        }
+        v.row("authorize-row", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+            if a.listener == INVALID && p.activity.pipe == 0 && a.username.is_empty() {
+                v.field("id", "Public Application ID", a.app_id, ui.FieldSpec { style: field }) { move value =>
+                    Event.Control { action: .AppId { value: move value } }
+                }
+            } else { label(mut v, a.app_id, INK, 14.0, 1) }
+            if a.listener != INVALID {
+                action(mut v, "cancel", "Cancel", 0x393b43, .Control { action: .Disconnect })
+            } else if a.username.is_empty() {
+                action(mut v, "oauth", "Sign in with Discord", ACCENT, .Control { action: .Authorize })
+            } else {
+                action(mut v, "disconnect", "Clear profile", 0x393b43, .Control { action: .Disconnect })
+            }
+        }
+        label(mut v, a.message, MUTED, 14.0, 0)
+        label(mut v, "Read-only profile and server list. Personal message sending is disabled.", MUTED, 13.0, 0)
+        if !a.username.is_empty() { label(mut v, "@${a.username}", 0x68d7bd, 16.0, 3) }
+        label(mut v, "GAME ACTIVITY", 0xff6672, 12.0, 3)
+        label(mut v, "Share a game title as activity details on the account open in Discord Desktop.", MUTED, 14.0, 0)
+        v.row("presence-row", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+            if p.activity.pipe == 0 {
+                v.field("game", "Game title", p.activity.game, ui.FieldSpec { style: field }) { move value =>
+                    Event.Control { action: .Game { value: move value } }
+                }
+                action(mut v, "publish", "Share activity", ACCENT, .Control { action: .Share })
+                action(mut v, "watch", "Share until window closes", 0x393b43, .Control { action: .Watch })
+            } else {
+                label(mut v, p.activity.game, INK, 15.0, 2)
+                action(mut v, "clear", "Stop sharing", 0x393b43, .Control { action: .Stop })
+            }
+        }
+        label(mut v, p.activity.feedback, MUTED, 14.0, 0)
+        label(mut v, "WINDOWS AUDIO", 0xff6672, 12.0, 3)
+        label(mut v, "${p.inputs.len()} input devices   ·   ${p.outputs.len()} output devices", INK, 14.0, 1)
+        v.row("sound-row", ui.Box { gap: 10.0 }) { mut v =>
+            action(mut v, "sound", "Sound settings", 0x393b43, .Control { action: .Audio })
+            action(mut v, "test", if live.voice.deaf { "Sound muted" } else { "Play test sound" }, 0x393b43, .Control { action: .TestSound })
+            action(mut v, "devices", "Refresh", 0x393b43, .Control { action: .Devices })
+        }
+        for name in p.inputs { label(mut v, "Input    ·    $name", MUTED, 13.0, 0) }
+        for name in p.outputs { label(mut v, "Output    ·    $name", MUTED, 13.0, 0) }
+        if !a.servers.is_empty() {
+            label(mut v, "YOUR SERVERS  ·  READ ONLY", 0xff6672, 12.0, 3)
+            for i in 0..a.servers.len() {
+                let st = v.style(ink(INK, 15.0, 2))
+                v.text("guild-$i", a.servers[i].name, st)
+            }
+        }
+    }
+}
+
+fn account_section(live: Live, mut v: ui.View<Event>, field: ui.StyleId) {
+    label(mut v, "PERSONAL ACCOUNT", 0xff6672, 12.0, 3)
+    if live.session.is_empty() {
+        label(mut v, "Experimental third-party client. Discord may restrict or terminate your account.", 0xffc48a, 14.0, 2)
+        label(mut v, "Direct sign-in sends credentials to Discord. Verification may require the official client.", MUTED, 13.0, 0)
+        action(mut v, "personal-login", "I understand · Sign in directly", ACCENT, .Online { action: .Login })
+    } else {
+        v.row("live-user", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+            label(mut v, "@${live.username}", 0x68d7bd, 16.0, 3)
+            action(mut v, "inbox", "Direct messages", ACCENT, .Online { action: .Inbox })
+            if live.ws == 0 { action(mut v, "retry", "Reconnect", 0x393b43, .Online { action: .Connect }) }
+            action(mut v, "sign-out", "Sign out", 0x393b43, .Online { action: .Logout })
+        }
+        action(mut v, "find-people", "Find people", ACCENT, .Online { action: .Inbox })
+    }
+    label(mut v, live.status, MUTED, 14.0, 1)
+    if !live.servers.is_empty() {
+        label(mut v, "SERVERS", 0xff6672, 12.0, 3)
+        v.scroll("guilds", ui.Box { h: .Fixed { pt: 158.0 }, gap: 5.0 }) { mut v =>
+            for i in 0..live.servers.len() {
+                action(mut v, "guild-$i", live.servers[i].name, 0x393b43, .Online { action: .Server { index: i } })
+            }
+        }
+    }
+}

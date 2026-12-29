@@ -1,0 +1,101 @@
+namespace client
+
+pub struct Portrait { path: str, image: ui.ImageId, done: bool = false }
+pub struct Download { path: str, rgba: Vec<u8> }
+fn picture_path(folder: str, id: str, hash: str) -> str {
+    if !decimal_id(id) || hash.is_empty() || hash.len() > 64 { return "" }
+    for i in 0..hash.len() {
+        let c = hash.byte(i)
+        if !(c >= 48 && c <= 57 || c >= 97 && c <= 102 || c == 95) { return "" }
+    }
+    "/$folder/$id/$hash.png?size=64"
+}
+fn user_picture(u: std.json.Cursor) -> str {
+    let id = u.str_or("id", "") ?? ""
+    if !decimal_id(id) { return "" }
+    let photo = picture_path("avatars", id, u.str_or("avatar", "") ?? "")
+    if !photo.is_empty() { return move photo }
+    let legacy = std.num.parse_u64(u.str_or("discriminator", "") ?? "") ?? 0
+    let index = if legacy > 0 { legacy % 5 } else { ((std.num.parse_u64(id) ?? 0) / 4194304) % 6 }
+    "/embed/avatars/$index.png"
+}
+
+// CDN requests never carry account credentials or follow redirects.
+fn fetch_picture(path: str) -> Vec<u8> needs { Windows } {
+    let session = Windows.http(wide_ascii("BloodCord/0.6"), 4, 0, 0, 0)
+    if session == 0 { return [] }
+    defer { let _ = Windows.close(session) }
+    if Windows.timeouts(session, 2500, 2500, 3000, 3000) == 0 { return [] }
+    let host = Windows.connect(session, wide_ascii("cdn.discordapp.com"), 443, 0)
+    if host == 0 { return [] }
+    defer { let _ = Windows.close(host) }
+    let req = Windows.request(host, wide_ascii("GET"), wide_ascii(path), 0, 0, 0, 0x00800000)
+    if req == 0 { return [] }
+    defer { let _ = Windows.close(req) }
+    let never: u32 = 0
+    if Windows.option(req, 88, mut never, 4) == 0 { return [] }
+    if Windows.post(req, wide_ascii(""), 0, terminated(""), 0, 0, 0) == 0 || Windows.receive(req, 0) == 0 { return [] }
+    let status: u32 = 0
+    let width: u32 = 4
+    if Windows.status(req, 0x20000013, 0, mut status, mut width, 0) == 0 || status != 200 { return [] }
+    let buf: Vec<u8> = Vec.filled(524288, 0)
+    let used: u64 = 0
+    while used < buf.len() {
+        let n: u32 = 0
+        let capacity = (buf.len() - used).to_u32()
+        if Windows.read(req, mut buf.items.slice_mut(used, 524288), capacity, mut n) == 0 { return [] }
+        if n == 0 { break }
+        used += n.to_u64()
+    }
+    let out: Vec<u8> = Vec.filled(16384, 0)
+    if Windows.avatar_png(buf, used, mut out.items.slice_mut(0, 16384), 16384) != 1 { return [] }
+    move out
+}
+fn picture_worker(queue: std.sync.Channel<str>, ready: std.sync.Channel<Download>) needs { Windows } {
+    loop {
+        let .Ok(path) = try queue.recv() else { break }
+        let rgba = fetch_picture(path)
+        if ready.send(Download { path: move path, rgba: move rgba }) is .Err(_) { break }
+    }
+}
+fn photo_id(l: Live, path: str) -> ui.ImageId {
+    if !path.is_empty() {
+        for p in l.images { if p.path == path { return p.image } }
+    }
+    ui.ImageId.none()
+}
+fn enqueue_photo(mut images: Vec<Portrait>, path: str, queue: std.sync.Channel<str>) {
+    if path.is_empty() || images.len() >= 256 { return }
+    for p in images { if p.path == path { return } }
+    if queue.try_send(path.clone()) is .Ok(_) {
+        images.push(Portrait { path: path.clone(), image: ui.ImageId.none() })
+    }
+}
+fn picture_tick(mut s: Model, queue: std.sync.Channel<str>, ready: std.sync.Channel<Download>, mut win: ui.Window) needs { ui.WindowHost } {
+    for _i in 0..12 {
+        let .Ok(item) = ready.try_recv() else { break }
+        for i in 0..s.live.images.len() {
+            if s.live.images[i].path == item.path && !s.live.images[i].done {
+                s.live.images[i].done = true
+                if item.rgba.len() == 16384 { s.live.images[i].image = win.upload_image(item.rgba.view_of(), 64, 64) }
+                break
+            }
+        }
+    }
+    if s.live.session.is_empty() { return }
+    enqueue_photo(mut s.live.images, s.live.photo, queue)
+    if !s.live.dm_home {
+        for face in s.rooms[s.active].faces { enqueue_photo(mut s.live.images, face, queue) }
+    }
+    for guild in s.live.servers { enqueue_photo(mut s.live.images, guild.icon, queue) }
+    for i in s.live.base..s.rooms.len() { enqueue_photo(mut s.live.images, s.rooms[i].icon, queue) }
+}
+fn show_photo(mut v: ui.View<Event>, key: str, image: ui.ImageId, size: f32) {
+    v.image(key, ui.Size { w: size, h: size }, image)
+}
+fn check_avatar() -> u8 needs { Windows } {
+    let rgba = fetch_picture("/embed/avatars/0.png")
+    if rgba.len() != 16384 { return 71 }
+    if rgba[3] != 0 || rgba[8323] == 0 { return 72 }
+    0
+}

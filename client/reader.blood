@@ -1,0 +1,146 @@
+namespace client
+
+@derive(Copy)
+pub struct Socket { ws: u64 = 0, host: u64 = 0, session: u64 = 0, generation: u64 = 0 }
+pub struct Frame { generation: u64, data: str }
+
+fn release_socket(sock: Socket) needs { Windows } {
+    if sock.ws != 0 { let _ = Windows.close(sock.ws) }
+    if sock.host != 0 { let _ = Windows.close(sock.host) }
+    if sock.session != 0 { let _ = Windows.close(sock.session) }
+}
+
+fn reader(jobs: std.sync.Channel<Socket>, events: std.sync.Channel<Frame>) needs { Windows } {
+    // Keep ownership of the handles until the UI closes the job queue or
+    // replaces the connection. A recycled handle must never get a heartbeat.
+    let held = Socket {}
+    loop {
+        let next = try jobs.recv()
+        release_socket(held)
+        let .Ok(job) = next else { break }
+        held = job
+        loop {
+            let frame = read_event(job.ws)
+            let done = frame.is_empty()
+            if events.send(Frame { generation: job.generation, data: move frame }) is .Err(_) { break }
+            if done { break }
+        }
+    }
+}
+
+fn upgrade_socket(generation: u64) -> Socket needs { Windows } {
+    let bad = Socket {}
+    let session = Windows.http(wide_ascii("BloodCord/0.6"), 4, 0, 0, 0)
+    if session == 0 { return bad }
+    let keep = false
+    defer { if !keep { let _ = Windows.close(session) } }
+    if Windows.timeouts(session, 4000, 4000, 5000, 6000) == 0 { return bad }
+    let host = Windows.connect(session, wide_ascii("gateway.discord.gg"), 443, 0)
+    if host == 0 { return bad }
+    defer { if !keep { let _ = Windows.close(host) } }
+    let req = Windows.request(host, wide_ascii("GET"), wide_ascii("/?v=10&encoding=json"), 0, 0, 0, 0x00800000)
+    if req == 0 { return bad }
+    defer { let _ = Windows.close(req) }
+    let never: u32 = 0
+    if Windows.option(req, 88, mut never, 4) == 0 || Windows.upgrade(req, 114, 0, 0) == 0 { return bad }
+    if Windows.post(req, wide_ascii(""), 0, terminated(""), 0, 0, 0) == 0 || Windows.receive(req, 0) == 0 { return bad }
+    let ws = Windows.websocket(req, 0)
+    if ws == 0 { return bad }
+    keep = true
+    Socket { ws, host, session, generation }
+}
+
+fn send_ws(ws: u64, body: str) -> bool needs { Windows } {
+    !body.is_empty() && Windows.ws_send(ws, 2, std.bytes.of_str(body), body.len().to_u32()) == 0
+}
+
+fn disconnect(mut live: Live) needs { Windows } {
+    stop_voice(mut live, false)
+    live.speakers = []
+    if live.ws != 0 { let _ = Windows.shutdown(live.ws, 1000, 0, 0) }
+    live.ws = 0
+    live.gateway = Gateway {}
+    live.status = "Updates paused. Reconnect in Account & audio."
+}
+
+fn connect_live(mut live: Live, jobs: std.sync.Channel<Socket>) needs { Windows } {
+    if live.ws != 0 || !url_safe(live.session) { return }
+    live.generation += 1
+    let sock = upgrade_socket(live.generation)
+    if sock.ws == 0 { live.status = "Gateway unavailable. Refresh history manually."; return }
+    live.gateway = Gateway {}
+    let hello = dispatch(mut live.gateway, read_event(sock.ws)) ?? Dispatch.Other
+    if hello != .Hello || live.gateway.interval_ms < 1000 || live.gateway.interval_ms > 300000 {
+        release_socket(sock)
+        live.status = "Invalid Gateway greeting."
+        return
+    }
+    // Identify this independent client by its own name.
+    let identity = "{\"op\":2,\"d\":{\"token\":\"${live.session}\",\"properties\":{\"os\":\"Windows\",\"browser\":\"BloodCord\",\"device\":\"BloodCord\"},\"compress\":false}}"
+    if !send_ws(sock.ws, identity) || jobs.try_send(sock) is .Err(_) {
+        release_socket(sock)
+        live.status = "Gateway connection failed."
+        return
+    }
+    live.next_beat = Windows.now() + live.gateway.interval_ms / 2
+    live.ws = sock.ws
+    live.status = "Awaiting Gateway confirmation…"
+}
+
+fn poll_live(mut s: Model, events: std.sync.Channel<Frame>) needs { Windows } {
+    if s.live.ws == 0 { return }
+    let ping = Windows.now() >= s.live.next_beat
+    for _i in 0..64 {
+        let .Ok(frame) = events.try_recv() else { break }
+        if frame.generation != s.live.generation { continue }
+        if frame.data.is_empty() { disconnect(mut s.live); return }
+        let kind = dispatch(mut s.live.gateway, frame.data) ?? Dispatch.Other
+        voice_event(mut s.live, kind, frame.data)
+        match kind {
+            .Members => member_results(mut s.live, frame.data)
+            .Heartbeat => ping = true
+            .Ready => {
+                s.live.status = "Gateway connected"
+                let _ = ready_inbox(mut s, frame.data)
+            }
+            .Reset => { disconnect(mut s.live); return }
+            .Reconnect => { disconnect(mut s.live); return }
+            .Ack => if s.live.sent_at > 0 { s.live.latency = Windows.now() - s.live.sent_at; s.live.sent_at = 0 }
+            .Presence => presence(mut s.live, frame.data)
+            _ => receive_post(mut s, frame.data, kind)
+        }
+    }
+    if ping {
+        s.live.sent_at = Windows.now()
+        let body = beat(mut s.live.gateway)
+        if !send_ws(s.live.ws, body) { disconnect(mut s.live); return }
+        s.live.next_beat = Windows.now() + s.live.gateway.interval_ms
+    }
+}
+fn check_reader() -> u8 needs { Windows, std.tasks.Tasks } {
+    let sock = upgrade_socket(1)
+    if sock.ws == 0 { return 61 }
+    let jobs = std.sync.Channel.new<Socket>(1)
+    let events = std.sync.Channel.new<Frame>(64)
+    let status: u8 = 62
+    scope {
+        let task = fork { reader(jobs, events) }
+        let _ = jobs.try_send(sock)
+        let g = Gateway {}
+        if (try events.recv()) is .Ok(frame) {
+            let kind = dispatch(mut g, frame.data) ?? Dispatch.Other
+            if kind == .Hello && send_ws(sock.ws, beat(mut g)) {
+                if (try events.recv()) is .Ok(reply) {
+                    if (dispatch(mut g, reply.data) ?? Dispatch.Other) == .Ack { status = 0 }
+                }
+            }
+        }
+        let _ = Windows.shutdown(sock.ws, 1000, 0, 0)
+        jobs.close()
+        events.close()
+        std.tasks.Task.join_ok(move task)
+    }
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move events)
+    status
+}

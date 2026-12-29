@@ -1,0 +1,89 @@
+namespace client
+
+// Single-window event loop adapted from the pinned ui.app.run with native image uploads.
+fn run_desktop(
+    title: str,
+    w: f32,
+    h: f32,
+    move state: Model,
+    queue: std.sync.Channel<str>, ready: std.sync.Channel<Download>,
+    draw: |Model, mut ui.View<Event>| -> (),
+    on: |mut Model, move Event, mut ui.Cmds<Event>| -> (),
+) -> u8 from {} needs { ui.WindowHost, Windows } {
+    let r = ui.app.Runner.open<ui.app.Main, Event>()
+    defer r.close()
+    let s = move state
+    let opened = false
+    let clean = true
+    defer { if !clean { r.abort_turn() } }
+
+    while !r.should_exit() {
+        clean = false
+        r.sh.clear()
+        r.sh.window(ui.app.MAIN, title, w, h)
+        r.reconcile_windows()
+        if !opened {
+            if !r.is_open(ui.app.MAIN) { clean = true; return 2u8 }
+            let _ = r.with_window(ui.app.MAIN) { mut win =>
+                for n in 200..206 {
+                    let item = Windows.resource(0, n, 10)
+                    let image = ui.ImageId.none()
+                    if item != 0 && Windows.resource_size(0, item) == 16384 {
+                        let ptr = Windows.resource_ptr(Windows.load_resource(0, item))
+                        if ptr != 0 {
+                            let pixels: Vec<u8> = Vec.filled(16384, 0)
+                            Windows.copy_pixels(mut pixels.items.slice_mut(0, 16384), ptr, 16384)
+                            image = win.upload_image(pixels.view_of(), 64, 64)
+                        }
+                    }
+                    s.icons.push(image)
+                }
+            }
+            opened = true
+        }
+        let pump = r.begin_pre_shell()
+        loop {
+            match move pump {
+                .Done => {
+                    if r.is_post_route() { break }
+                    if r.check_quit_after_step() { clean = true; return 0u8 }
+                    let qp = r.maybe_queue_quit()
+                    if !(qp is .Done) {
+                        pump = move qp
+                        continue
+                    }
+                    r.reconcile_wakes()
+                    r.begin_post_route()
+                    pump = r.poll_and_begin_route()
+                }
+                .Draw { slot } => {
+                    let leased = r.take_slot(slot)
+                    if move leased is .Some(lw) {
+                        defer r.restore_slot(slot, move lw)
+                        draw(s, mut lw.session.scene.draft)
+                    }
+                    pump = r.after_draw()
+                }
+                .On { slot, msg } => {
+                    let sink = r.begin_on_any(slot)
+                    if msg is .Online { .. } {
+                        let logout = false
+                        if msg is .Online { action } { logout = action is .Logout }
+                        let _ = r.with_window(ui.app.MAIN) { mut win =>
+                            if logout {
+                                for p in s.live.images { if !p.image.is_none() { win.release_image(p.image) } }
+                            } else { picture_tick(mut s, queue, ready, mut win) }
+                        }
+                    }
+                    on(mut s, move msg, mut sink)
+                    pump = r.end_on_any(slot, move sink)
+                }
+                .ShellChange { .. } => {
+                    pump = .Done
+                }
+            }
+        }
+        clean = true
+    }
+    0u8
+}

@@ -1,0 +1,50 @@
+namespace client
+
+fn fold_name(text: str) -> str {
+    let bytes = Vec.filled(0, 0u8)
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        bytes.push(if c >= 65 && c <= 90 { c + 32 } else { c })
+    }
+    std.text.from_utf8_slice(bytes.view_of()) ?? ""
+}
+
+fn search_people(mut s: Model) needs { Windows } {
+    let q = s.live.pending_dm.trim()
+    if decimal_id(q) { new_dm(mut s); return }
+    if q.is_empty() || q.len() > 100 { s.live.dm_error = "Enter a name to search."; return }
+    if !s.live.gateway.ready || !decimal_id(s.live.search_server) {
+        s.live.dm_error = "Open a server first to search its members."
+        return
+    }
+    s.live.results = []
+    s.live.nonce += 1
+    let query = std.json.encode(q)
+    let packet = "{\"op\":8,\"d\":{\"guild_id\":[\"${s.live.search_server}\"],\"query\":$query,\"limit\":25,\"presences\":false,\"nonce\":\"find-${s.live.nonce}\"}}"
+    s.live.waiting = send_ws(s.live.ws, packet)
+    s.live.search_until = Windows.now() + 10000
+    s.live.dm_error = if s.live.waiting { "Searching ${s.live.search_name}…" } else { "Member search unavailable." }
+}
+
+fn member_results(mut l: Live, raw: str) {
+    if !l.waiting { return }
+    let bytes = std.bytes.of_str(raw)
+    let .Ok(data) = try std.json.Cursor.new(bytes).field("d") else { return }
+    if (data.str_or("nonce", "") ?? "") != "find-${l.nonce}" || (data.str_or("guild_id", "") ?? "") != l.search_server { return }
+    let .Ok(list) = try data.field("members") else { return }
+    let rows = list
+    l.waiting = false
+    loop {
+        let .Some(row) = rows.next_elem() ?? Option.None else { break }
+        let .Ok(user) = try row.field("user") else { continue }
+        let id = user.str_or("id", "") ?? ""
+        let handle = user.str_or("username", "") ?? ""
+        if !decimal_id(id) || id == l.me || handle.is_empty() { continue }
+        let nick = row.str_or("nick", "") ?? ""
+        let name = if nick.is_empty() { "@$handle" } else { "$nick · @$handle" }
+        l.results.push(Server { id: move id, name: move name })
+        if l.results.len() >= 25 { break }
+    }
+    l.dm_error = if l.results.is_empty() { "No matching members in ${l.search_name}." } else { "" }
+}
+

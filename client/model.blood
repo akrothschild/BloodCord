@@ -1,0 +1,73 @@
+namespace client
+
+@derive(std.Json)
+pub struct Post { pinned: bool = false, media: str = "", reactions: str = "", reply: str = "", author: str, stamp: str, body: str }
+pub struct Room {
+    recipient: str = ""
+    icon: str = ""
+    faces: Vec<str> = []
+    channel: str = ""
+    server: str = ""
+    ids: Vec<str> = []
+    unread: bool = false
+    group: str
+    name: str
+    posts: Vec<Post> = []
+    draft: str = ""
+}
+pub struct Model {
+    icons: Vec<ui.ImageId> = []
+    profile: bool = false
+    tab: u64 = 0
+    setup: bool = false
+    live: Live = Live {}
+    panel: Panel = Panel {}
+    show_settings: bool = false
+    rooms: Vec<Room> = []
+    active: u64 = 0
+    page: u64 = 0
+    query: str = ""
+    notice: str = ""
+}
+pub enum Event {
+    Profile
+    Command
+    Tab { index: u64 }
+    Online { action: LiveAction }
+    Pick { id: u64 }
+    LiveEdit { channel: str, value: str }
+    Find { value: str }
+    Control { action: Action }
+    Settings
+    Older
+    Newer
+}
+
+fn initial() -> Model { Model { rooms: [Room { group: "Discord", name: "" }] } }
+
+fn open_model() -> Model needs { std.sys.Fs } {
+    let s = initial()
+    s.show_settings = true
+    let id = (std.sys.Fs.read_text("application-id.txt") ?? "").trim()
+    if decimal_id(id) { s.panel.account.app_id = move id }
+    move s
+}
+
+fn update(mut s: Model, move event: Event) {
+    let i = s.active
+    match move event {
+        .Tab { index } => { s.tab = index; s.page = 0 }
+        .Profile => s.profile = !s.profile
+        .Command => ()
+        .Pick { .. } => ()
+        .Find { value } => { s.query = move value; s.page = 0 }
+        .LiveEdit { channel, value } => {
+            if !channel.is_empty() && channel == s.rooms[i].channel { s.rooms[i].draft = move value }
+        }
+        .Control { .. } => ()
+        .Online { .. } => ()
+        .Settings => if s.live.session.is_empty() { s.setup = !s.setup } else { s.show_settings = !s.show_settings }
+        .Older => s.page += 1
+        .Newer => if s.page > 0 { s.page -= 1 }
+    }
+}
